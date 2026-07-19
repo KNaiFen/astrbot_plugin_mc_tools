@@ -15,8 +15,9 @@
 
 ## 项目约束
 
-- 这是 AstrBot 的 Minecraft Java 服务器状态查询插件，当前插件版本为 `v2.4.0`，SQLite schema 版本为 `5`。
+- 这是 AstrBot 的 Minecraft Java 服务器状态查询插件，当前插件版本为 `v2.5.0`，SQLite schema 版本为 `5`。
 - `main.py` 中的命令名称、参数语义和权限是用户可见契约；未获明确授权时保持兼容。
+- `/mc`、`/mcdata` 可按唯一名称片段查询；ID 和完整名称优先，多结果必须拒绝执行。`/mcget`、`/mcdel`、`/mcup` 保持精确名称或 ID 语义。
 - 持久数据位于 `StarTools.get_data_dir("astrbot_mcgetter") / "mcgetter.sqlite3"`。这个目录名与 `metadata.yaml` 的插件名不同，修改时必须提供数据迁移，禁止直接改名导致旧数据不可见。
 - 旧 JSON `2.3` 及更早格式只作为首次 SQLite 迁移来源；数据库存在后不得再写旧 JSON，迁移必须保持原子性、幂等性和旧文件只读。
 - 趋势数据使用 1/10/30/60 分钟最大值分层，边界为 24 小时、7 天和 30 天；修改压缩边界、桶主键或时间语义时必须提供迁移与回归测试。

@@ -1,6 +1,6 @@
 # 开发资料索引
 
-- [项目结构与运行机制](project-overview.md)：`v2.4.0` 命令、SQLite schema、旧 JSON 迁移、采样压缩、失败区间、趋势渲染和已知风险。
+- [项目结构与运行机制](project-overview.md)：`v2.5.0` 命令、唯一名称匹配、SQLite schema、旧 JSON 迁移、采样压缩、失败区间、趋势渲染和已知风险。
 - [AstrBot 插件开发接口](astrbot-plugin-development.md)：固定到 AstrBot 4.26.7 的官方接口摘要、项目兼容性和升级检查表。
 - [Grafana 时间序列策略参考](grafana-trend-strategy.md)：固定到 Grafana v13.1.0 的查询间隔、聚合、连线、点标记和缺口策略。
 
