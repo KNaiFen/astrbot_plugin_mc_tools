@@ -689,7 +689,7 @@ class MyPlugin(Star):
                 selected_servers = list(servers.values())
 
             rendered_count = 0
-            has_history = False
+            has_renderable_data = False
             limit_reached = False
             for server in selected_servers:
                 if not request.identifier and rendered_count >= MAX_TREND_IMAGES:
@@ -715,8 +715,6 @@ class MyPlugin(Star):
                     ):
                         continue
                     history.append((point.timestamp, point.count, resolution))
-                if not history:
-                    continue
                 gaps = await self.database.get_trend_gaps(
                     scope_id,
                     server["id"],
@@ -727,7 +725,9 @@ class MyPlugin(Star):
                     (gap.start_time, gap.end_time)
                     for gap in gaps
                 ]
-                has_history = True
+                if not history and not gap_ranges:
+                    continue
+                has_renderable_data = True
                 try:
                     image_base64 = await asyncio.to_thread(
                         generate_trend_chart_image,
@@ -761,7 +761,7 @@ class MyPlugin(Star):
                         "请使用 /mcdata <ID> <时间范围> 查询其他服务器。"
                     )
                 return
-            if has_history:
+            if has_renderable_data:
                 yield event.plain_result("趋势图生成失败，请稍后再试。")
             elif request.identifier:
                 yield event.plain_result("指定时段内暂无该服务器的趋势数据。")

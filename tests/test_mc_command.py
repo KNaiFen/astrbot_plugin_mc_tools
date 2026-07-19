@@ -603,6 +603,38 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
             [(40_000, 41_740)],
         )
 
+    async def test_failure_interval_without_population_points_still_renders(self):
+        server = self.servers["9"]
+        self.plugin.database.get_server.return_value = server
+        self.plugin.database.get_trend_gaps.return_value = [
+            types.SimpleNamespace(
+                start_time=40_000,
+                end_time=None,
+                failure_count=12,
+            )
+        ]
+
+        with (
+            patch.object(MAIN.time, "time", return_value=100_000),
+            patch.object(
+                MAIN,
+                "generate_trend_chart_image",
+                return_value="chart",
+            ) as render,
+        ):
+            results = await collect_results(self.plugin.mcdata(self.event, "9"))
+
+        self.assertEqual(results, [["chart"]])
+        render.assert_called_once_with(
+            [],
+            "九号服",
+            start_time=13_600,
+            end_time=100_000,
+            range_label="24 小时",
+            interval_seconds=120,
+            gap_ranges=[(40_000, None)],
+        )
+
     async def test_numeric_argument_is_all_server_hours_when_id_is_absent(self):
         async def trend_points(_scope, server_id, _start, _end, **_kwargs):
             return [

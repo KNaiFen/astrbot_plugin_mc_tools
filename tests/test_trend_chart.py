@@ -10,6 +10,8 @@ from PIL import Image, ImageDraw
 from script.trend_chart import (
     AXIS_CANDIDATE_COUNT,
     BUNDLED_FONT_PATH,
+    CURVE,
+    UNREACHABLE_LANE_HEIGHT,
     TrendSeriesPoint,
     _load_font,
     aggregate_history_max,
@@ -28,6 +30,11 @@ from script.trend_chart import (
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def is_unreachable_pixel(pixel):
+    red, green, blue = pixel
+    return red >= 120 and red >= green + 35 and red >= blue + 35
 
 
 class TrendChartTests(unittest.TestCase):
@@ -133,6 +140,15 @@ class TrendChartTests(unittest.TestCase):
         self.assertNotIn(4500, {point.timestamp for point in visible})
         self.assertEqual(len(inferred_runs), 2)
         self.assertEqual(len(explicit_runs), 2)
+
+    def test_gap_ranges_clip_open_intervals_and_merge_adjacent_ranges(self):
+        gaps = normalize_gap_ranges(
+            [(-60, 60), (60, 120), (200, None), (400, None)],
+            start_time=0,
+            end_time=300,
+        )
+
+        self.assertEqual(gaps, [(0, 120), (200, 300)])
 
     def test_legacy_hourly_observations_are_isolated(self):
         legacy_hourly = [
@@ -290,6 +306,85 @@ class TrendChartTests(unittest.TestCase):
         self.assertEqual(image.mode, "P")
         self.assertIsNotNone(image.getbbox())
         self.assertGreater(len(image.getcolors(maxcolors=1_000_000)), 20)
+
+    def test_unreachable_lane_separates_zero_and_keeps_subpixel_gap_visible(self):
+        start = int(datetime(2026, 7, 12, 12, tzinfo=SHANGHAI).timestamp())
+        end = start + 7 * 24 * 3600
+        history = [
+            (start + 5 * 60 + index * 10 * 60, 0, 10)
+            for index in range(7 * 24 * 6)
+        ]
+        gap_start = start + 2 * 24 * 3600 + 3600
+        tiny_gap_start = start + 5 * 24 * 3600 + 12_345
+
+        encoded = generate_trend_chart_image(
+            history,
+            "测试服务器",
+            start_time=start,
+            end_time=end,
+            range_label="7 天",
+            interval_seconds=15 * 60,
+            gap_ranges=[
+                (gap_start, gap_start + 29 * 60),
+                (tiny_gap_start, tiny_gap_start + 30),
+            ],
+        )
+        image = Image.open(io.BytesIO(base64.b64decode(encoded))).convert("RGB")
+
+        def near_color(pixel, expected):
+            return all(
+                abs(actual - target) <= 45
+                for actual, target in zip(pixel, expected)
+            )
+
+        red_x_positions = sorted(
+            {
+                x
+                for y in range(image.height - 80, image.height - 60)
+                for x in range(100, image.width - 30)
+                if is_unreachable_pixel(image.getpixel((x, y)))
+            }
+        )
+        red_groups = sum(
+            following > previous + 1
+            for previous, following in zip(red_x_positions, red_x_positions[1:])
+        ) + bool(red_x_positions)
+        green_rows = [
+            y
+            for y in range(110, image.height - 60)
+            for x in range(100, image.width - 30)
+            if near_color(image.getpixel((x, y)), CURVE)
+        ]
+
+        self.assertGreaterEqual(red_groups, 2)
+        self.assertTrue(green_rows)
+        self.assertGreaterEqual(
+            image.height - 70 - max(green_rows),
+            UNREACHABLE_LANE_HEIGHT - 4,
+        )
+
+    def test_open_unreachable_interval_renders_without_population_points(self):
+        start = int(datetime(2026, 7, 18, 12, tzinfo=SHANGHAI).timestamp())
+        end = start + 24 * 3600
+
+        encoded = generate_trend_chart_image(
+            [],
+            "测试服务器",
+            start_time=start,
+            end_time=end,
+            range_label="24 小时",
+            gap_ranges=[(start + 3600, None)],
+        )
+        payload = base64.b64decode(encoded)
+        image = Image.open(io.BytesIO(payload)).convert("RGB")
+        red_pixels = sum(
+            is_unreachable_pixel(image.getpixel((x, y)))
+            for y in range(image.height - 80, image.height - 60)
+            for x in range(100, image.width - 30)
+        )
+
+        self.assertGreater(red_pixels, 100)
+        self.assertLess(len(encoded.encode("ascii")), 64 * 1024)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ DEFAULT_CHART_HEIGHT = 520
 PLOT_LEFT_PIXELS = 78
 PLOT_RIGHT_PADDING_PIXELS = 32
 POINT_VISIBILITY_SPACING = 8
+UNREACHABLE_LANE_HEIGHT = 32
 MIN_QUERY_INTERVAL_SECONDS = 60
 _NICE_INTERVALS_SECONDS = (
     60,
@@ -53,6 +54,8 @@ MUTED = (166, 173, 181)
 GRID = (58, 63, 68)
 CURVE = (82, 214, 164)
 POINT = (255, 184, 77)
+UNREACHABLE = (244, 92, 92)
+UNREACHABLE_LABEL = "-1"
 
 
 @dataclass(frozen=True)
@@ -454,6 +457,7 @@ def generate_trend_chart_image(
         start_time=start_time,
         end_time=end_time,
     )
+    has_unreachable = bool(explicit_gaps)
     series = filter_points_in_gaps(series, explicit_gaps)
     real_maximum = max((point.count for point in series), default=0)
     valid_count = len(series)
@@ -467,13 +471,19 @@ def generate_trend_chart_image(
     stat_font = _load_font(12 * scale)
     axis_font = _load_font(12 * scale)
 
-    widest_tick = max(_text_width(draw, str(tick), axis_font) for tick in ticks)
+    y_labels = [str(tick) for tick in ticks]
+    if has_unreachable:
+        y_labels.append(UNREACHABLE_LABEL)
+    widest_tick = max(_text_width(draw, text, axis_font) for text in y_labels)
     left = max(PLOT_LEFT_PIXELS * scale, widest_tick + 24 * scale)
     right = (width - PLOT_RIGHT_PADDING_PIXELS) * scale
     top = 112 * scale
     bottom = (height - 70) * scale
+    normal_bottom = bottom - (
+        UNREACHABLE_LANE_HEIGHT * scale if has_unreachable else 0
+    )
     plot_width = right - left
-    plot_height = bottom - top
+    normal_plot_height = normal_bottom - top
 
     title = _fit_text(
         draw,
@@ -503,21 +513,25 @@ def generate_trend_chart_image(
         return left + plot_width * (bounded - start_time) / duration_seconds
 
     def y_at(count: int) -> float:
-        return bottom - plot_height * count / max(1, y_maximum)
+        return normal_bottom - normal_plot_height * count / max(1, y_maximum)
 
-    for tick in ticks:
-        y = y_at(tick)
-        draw.line((left, y, right, y), fill=GRID, width=scale)
-        text = str(tick)
+    def draw_y_label(text: str, y: float, color: tuple[int, int, int]) -> None:
         bbox = draw.textbbox((0, 0), text, font=axis_font)
         text_width = bbox[2] - bbox[0]
         text_height = bbox[3] - bbox[1]
         draw.text(
             (left - 12 * scale - text_width, y - text_height / 2 - bbox[1]),
             text,
-            fill=MUTED,
+            fill=color,
             font=axis_font,
         )
+
+    for tick in ticks:
+        y = y_at(tick)
+        draw.line((left, y, right, y), fill=GRID, width=scale)
+        draw_y_label(str(tick), y, MUTED)
+    if has_unreachable:
+        draw_y_label(UNREACHABLE_LABEL, bottom, UNREACHABLE)
     draw.rectangle((left, top, right, bottom), outline=GRID, width=scale)
 
     target_times = build_target_timestamps(start_time, end_time)
@@ -575,13 +589,36 @@ def generate_trend_chart_image(
                 width=scale,
             )
 
+    if has_unreachable:
+        unreachable_radius = 4 * scale
+        for gap_start, gap_end in explicit_gaps:
+            start_x = x_at(gap_start)
+            end_x = x_at(gap_end)
+            draw.line(
+                (start_x, bottom, end_x, bottom),
+                fill=UNREACHABLE,
+                width=2 * scale,
+            )
+            for marker_x in (start_x, end_x):
+                draw.ellipse(
+                    (
+                        marker_x - unreachable_radius,
+                        bottom - unreachable_radius,
+                        marker_x + unreachable_radius,
+                        bottom + unreachable_radius,
+                    ),
+                    fill=UNREACHABLE,
+                    outline=BACKGROUND,
+                    width=scale,
+                )
+
     output = canvas.resize(
         (width, height),
         Image.Resampling.LANCZOS,
     )
     output = output.quantize(
         colors=OUTPUT_PALETTE_COLORS,
-        method=Image.Quantize.MEDIANCUT,
+        method=Image.Quantize.MAXCOVERAGE,
         dither=Image.Dither.NONE,
     )
     buffer = io.BytesIO()
