@@ -2,7 +2,7 @@
 
 ## 当前基线
 
-- 项目：`astrbot_mcgetter_enhanced`
+- 项目：`astrbot_plugin_mc_tools`
 - 类型：AstrBot Minecraft Java 服务器插件
 - 插件版本：`v2.5.0`
 - SQLite schema：`5`
@@ -15,8 +15,10 @@
 
 | 路径 | 职责 |
 | --- | --- |
+| `_conf_schema.json` | AstrBot WebUI 主群/子群共享配置定义 |
 | `main.py` | 9 个命令、插件生命周期、实时查询、去重采样和小时压缩调度 |
 | `script/database.py` | SQLite schema、CRUD、状态、趋势与失败区间事务、分层压缩、旧 JSON 原子迁移 |
+| `script/group_sharing.py` | 共享关系校验、同平台 scope 路由和子群旧 scope 识别 |
 | `script/mcdata_args.py` | `/mcdata` 时间范围、单位、上限和单参数 ID 歧义解析 |
 | `script/server_match.py` | `/mc`、`/mcdata` 的 ID、完整名称和唯一名称片段匹配及歧义提示 |
 | `script/trend_chart.py` | 像素查询间隔、显示桶 MAX、严格缺桶断线、`-1` 故障轨道、跨日线与紧凑 PNG 渲染 |
@@ -44,14 +46,24 @@
 
 `/mc`、`/mcdata` 依次按 ID、原样完整名称、忽略英文大小写的完整名称和连续子串匹配；只有一个结果时执行，多结果列出候选并拒绝查询。管理员地址、删除和更新命令保持精确标识。`/mcdata` 默认 `24h`，支持无单位小时、`h`、`d` 和大小写单位，最大 `365d`；单个纯数字若匹配服务器 ID 则按单服处理，否则作为全服小时数。
 
+共享子群的 `/mc`、`/mcdata`、`/mclist`、`/mcget` 使用同一平台实例内主群的数据 scope；后者仍保留管理员权限。`/mcadd`、`/mcdel`、`/mcup`、`/mccleanup` 在子群中于任何解析、联网或数据库操作前拒绝。子群无参数 `/mc` 不触发主群清理。
+
+## 插件配置
+
+根目录 `_conf_schema.json` 使用 AstrBot `template_list` 提供多组共享关系，每项包含 `enabled`、`main_group_id` 和 `child_group_ids`。`MyPlugin.__init__()` 接收官方注入的 `AstrBotConfig` 并构建只读内存映射；配置保存后由 AstrBot 热重载插件，因此不需要运行时轮询配置文件。
+
+启用关系必须包含一个主群和至少一个子群。解析器会裁剪空白、去除同项重复子群，并拒绝重复主群、跨项重复子群以及任何同时作为主群和子群的群号。映射按群 ID 定义，但目标 scope 保留事件的 `platform_id`，所以相同关系会在每个平台适配器实例中独立生效。
+
+配置是共享关系的唯一事实源。SQLite 不镜像关系表，schema 保持 `5`，避免 WebUI 配置与数据库关系漂移。
+
 ## 生命周期
 
 ### 初始化
 
 1. `initialize()` 获取 `StarTools.get_data_dir("astrbot_mcgetter")`。
 2. `McDatabase.open_or_migrate()` 在同一事件循环内串行打开数据库；数据库不存在时先迁移旧 JSON。
-3. 创建采样锁和容量为 8 的查询信号量。
-4. 保存 `_sampling_loop()` 的任务句柄并启动。循环第一步立即采样。
+3. 清空会话迁移缓存和已暂停子群 scope 缓存，创建采样锁与容量为 8 的查询信号量。
+4. 保存 `_sampling_loop()` 的任务句柄并启动。循环第一步立即识别共享子群旧 scope、关闭其开放故障并从采样目标中排除。
 
 初始化或迁移失败会继续向上抛出，插件不会带着部分数据库运行；迁移取消会关闭并删除唯一临时库。插件生命周期锁保证并发 `initialize()` 只创建一条连接和一个采样任务。
 
@@ -89,6 +101,8 @@ schema v1/v2 会先补齐 v3 的唯一地址和全局压缩索引；低于 v4 �
 以 `scope_id` 为主键，保存每个会话范围的 `next_id` 和 `last_cleanup`。运行时优先使用 `session:{event.unified_msg_origin}`，从而隔离不同平台实例上的同号群和不同私聊；服务器 ID 在 scope 内单调递增。
 
 旧版纯群号 scope 在对应群首次访问时通过单事务复制服务器、趋势点和失败区间，删除旧 scope，并在 `meta` 记录迁移目标。若目标 scope 已存在则不自动合并，以免覆盖同名或同 ID 数据。旧版空字符串私聊 scope 无法可靠恢复到具体用户，会原样保留且不再作为运行时 scope 使用。
+
+共享子群访问时先完成自身旧纯群号到统一会话 scope 的既有迁移，再把查询路由到同平台主群 scope；主群旧纯群号也会按需迁移。子群自身的服务器和历史不复制到主群，解除共享后仍可恢复使用。
 
 ### `servers`
 
@@ -135,7 +149,8 @@ schema v1/v2 会先补齐 v3 的唯一地址和全局压缩索引；低于 v4 �
 ### 分钟采样
 
 - 启动后立即执行，之后睡眠到下一整分钟。
-- 每轮从 `servers` 读取全部目标，建立 `host -> targets` 映射。
+- 每轮从 `servers` 读取全部目标，先过滤当前配置中的子群旧 scope，再建立 `host -> targets` 映射。
+- 首次暂停子群 scope 时只关闭仍开放的 `trend_gaps`，不写人数、不删除服务器，也不改动已经结束的历史区间。
 - 同地址跨 scope 只调用一次 `get_server_status()`。
 - 查询共享容量为 8 的信号量，`asyncio.wait_for()` 包住信号量获取与实际查询，整个过程最多 10 秒。
 - 分钟采样和全服 `/mc` 只解析核心在线人数；仅单服 `/mc` 请求玩家样本或 CSU 定制玩家接口。

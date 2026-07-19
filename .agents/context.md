@@ -21,6 +21,7 @@
 
 - `main.py`：9 个命令、统一会话 scope、SQLite 生命周期、实时查询、分钟采样和小时压缩调度。
 - `script/database.py`：五表 schema v5、scope 配额、唯一地址、CRUD、趋势与失败区间事务、显示桶 MAX、分层压缩和旧 JSON 原子迁移。
+- `script/group_sharing.py`：解析 AstrBot 主群/子群配置，校验关系并将子群路由到同平台实例的主群 scope。
 - `script/mcdata_args.py`：`/mcdata` 参数兼容、单位与 365 天边界。
 - `script/server_match.py`：ID、完整名称、忽略大小写的唯一名称片段匹配和候选提示。
 - `script/trend_chart.py`：Grafana 式像素查询间隔、显示桶 MAX、严格桶覆盖断线、红色 `-1` 故障轨道、共线点精简、北京时间跨日线和紧凑调色板 PNG。
@@ -39,7 +40,8 @@
 - 连续查询失败使用 `trend_gaps` 半开区间永久保留；失败不写人数 0 或 -1，下一次成功关闭区间，迟到事件不能重开已结束缺口。`-1` 仅为图表渲染哨兵。
 - 所有存储时间为 Unix 秒，显示为 `Asia/Shanghai`。
 - 删除服务器必须级联删除趋势点和失败区间。
-- 运行时 scope 为 `session:{event.unified_msg_origin}`；旧纯群号 scope 首次访问时原子迁移，归属不明的旧空私聊 scope 不自动认领。
+- 默认运行时 scope 为 `session:{event.unified_msg_origin}`；共享子群使用同平台实例的主群 scope。旧纯群号 scope 首次访问时原子迁移，归属不明的旧空私聊 scope 不自动认领。
+- 共享关系以 AstrBot 插件配置为唯一事实源，不写入 SQLite；子群原有数据不迁移、不合并、不删除。
 
 ## 命令契约
 
@@ -48,11 +50,12 @@
 - `/mcdata` 默认 `24h`，无单位或 `h` 表示小时，`d` 表示天，最大 `365d`。
 - `/mcdata` 单个纯数字匹配 ID 时优先视为服务器，否则视为全服小时数。
 - 历史图不依赖服务器当前可达性；人数点或失败区间任一存在即可渲染，全服模式跳过两者都没有的服务器。
+- 共享子群的 `/mc`、`/mcdata`、`/mclist`、`/mcget` 读取主群 scope；`/mcadd`、`/mcdel`、`/mcup`、`/mccleanup` 在任何副作用前拒绝。
 
 ## 后台契约
 
 - `initialize()` 打开或迁移数据库，并启动保存句柄的后台任务。
-- 启动后立即轻量采样，随后按整分钟对齐；同地址跨 scope 去重，容量 16 的队列由 8 个 worker 消费，排队与查询共用 10 秒超时。
+- 启动后立即轻量采样，随后按整分钟对齐；共享子群旧 scope 暂停采样并关闭开放故障。同地址跨有效 scope 去重，容量 16 的队列由 8 个 worker 消费，排队与查询共用 10 秒超时。
 - 采样轮次由锁防重叠；失败不写 0，而是打开或累计紧凑失败区间。
 - `terminate()` 先取消并等待任务，再关闭数据库连接。
 
@@ -79,6 +82,6 @@
 - 编译：`python3 -m compileall -q main.py script tests`
 - 单元测试：`python3 -m unittest discover -s tests -v`
 - 静态检查：`ruff check main.py script tests`
-- 覆盖数据库、迁移、命令、采样生命周期、参数和 PNG 渲染。
+- 覆盖数据库、迁移、共享配置、命令、采样生命周期、参数和 PNG 渲染。
 - CI 使用 Python 3.10/3.12，并检查依赖、115 项测试、Ruff、编译和 16 MB 市场包上限；当前 Git 归档约 2.8 MiB。
 - 真实 AstrBot 加载、权限、平台消息和热重载仍需外部测试环境。

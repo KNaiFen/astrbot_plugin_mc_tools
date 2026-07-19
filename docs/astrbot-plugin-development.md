@@ -23,6 +23,7 @@
 重点文件：
 
 - [事件与命令文档](https://github.com/AstrBotDevs/AstrBot/blob/fed29848ca0b3912ab6a8200a10cd0f2cb080f85/docs/zh/dev/star/guides/listen-message-event.md)
+- [插件配置文档](https://github.com/AstrBotDevs/AstrBot/blob/fed29848ca0b3912ab6a8200a10cd0f2cb080f85/docs/zh/dev/star/guides/plugin-config.md)
 - [消息发送文档](https://github.com/AstrBotDevs/AstrBot/blob/fed29848ca0b3912ab6a8200a10cd0f2cb080f85/docs/zh/dev/star/guides/send-message.md)
 - [存储文档](https://github.com/AstrBotDevs/AstrBot/blob/fed29848ca0b3912ab6a8200a10cd0f2cb080f85/docs/zh/dev/star/guides/storage.md)
 - [`astrbot.api.star` 公共导出](https://github.com/AstrBotDevs/AstrBot/blob/fed29848ca0b3912ab6a8200a10cd0f2cb080f85/astrbot/api/star/__init__.py)
@@ -110,12 +111,42 @@ support_platforms:
 - 可选 Logo 使用根目录 `logo.png`，推荐 1:1、256x256。
 - 插件市场压缩包不得超过 16 MB。
 
+## 插件配置
+
+AstrBot 会在插件根目录发现 `_conf_schema.json`，根据 schema 在 WebUI 生成配置界面，并把配置实体保存到 `data/config/{插件目录名}_config.json`。配置通过公共 `AstrBotConfig` 类型注入插件构造函数：
+
+```python
+from astrbot.api import AstrBotConfig
+from astrbot.api.star import Context, Star
+
+
+class ConfigPlugin(Star):
+    def __init__(self, context: Context, config: AstrBotConfig):
+        super().__init__(context)
+        self.config = config
+```
+
+本项目使用的配置类型：
+
+- `template_list`：从 AstrBot `4.10.4` 起支持，适合添加多组同结构条目；本项目最低版本 `4.16.0` 可直接使用。
+- `bool`、`string`、`list`：分别承载启用开关、主群 ID 和多个子群 ID。
+- `display_item`：在折叠条目中显示主群 ID，便于区分多套关系。
+- `default`：未配置时 `shared_group_sets=[]`，保持旧版逐会话隔离行为。
+
+AstrBot `4.26.7` 的 Dashboard 在配置格式校验并保存后，会调用 `plugin_manager.reload(plugin_name)` 热重载插件。插件应在构造函数中完成同步配置校验，在 `initialize()` 中建立依赖数据库的运行状态；不要自行监听或重复写入 AstrBot 配置文件。
+
+上游源码依据：
+
+- [`AstrBotConfig` 公共导出](https://github.com/AstrBotDevs/AstrBot/blob/fed29848ca0b3912ab6a8200a10cd0f2cb080f85/astrbot/api/__init__.py)
+- [插件 schema 加载与构造注入](https://github.com/AstrBotDevs/AstrBot/blob/fed29848ca0b3912ab6a8200a10cd0f2cb080f85/astrbot/core/star/star_manager.py)
+- [Dashboard 保存后热重载](https://github.com/AstrBotDevs/AstrBot/blob/fed29848ca0b3912ab6a8200a10cd0f2cb080f85/astrbot/dashboard/services/config_service.py)
+
 ## 公共导入入口
 
 本项目直接相关的稳定入口：
 
 ```python
-from astrbot.api import logger
+from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, MessageChain, filter
 from astrbot.api.star import Context, Star, StarTools
 import astrbot.api.message_components as Comp
@@ -234,6 +265,7 @@ await self.delete_kv_data("key")
 | 当前用法 | 4.26.7 状态 | 后续动作 |
 | --- | --- | --- |
 | `Star`、`Context`、`StarTools` | 公共 API，存在 | 保留 |
+| `_conf_schema.json`、`AstrBotConfig` | 公共插件配置机制，存在 | 用于主群/子群共享关系，保存后依赖官方热重载 |
 | `@filter.command` | 公共 API，存在 | 保留并补命令测试 |
 | `@filter.permission_type(ADMIN)` | 公共 API，存在 | 保留，确认每个命令的权限意图 |
 | `event.get_group_id()` | 存在；私聊为空 | 改造存储键前先覆盖群聊与私聊测试 |
@@ -269,9 +301,10 @@ await self.delete_kv_data("key")
 4. 比较命令注册、权限过滤和参数解析实现。
 5. 比较 `AstrMessageEvent` 的会话、群 ID、结果构造和消息发送接口。
 6. 比较 `Image.fromBase64()` 及消息组件公共入口。
-7. 阅读主仓库 `docs/zh/dev/star/` 的变更。
-8. 更新本文件顶部的版本、提交号、链接与兼容性表。
-9. 更新 `metadata.yaml` 的 `astrbot_version` 约束。
-10. 在真实 AstrBot 实例做加载、命令、图片、持久化和热重载验证。
+7. 比较 `_conf_schema.json` 支持类型、`AstrBotConfig` 注入和 Dashboard 配置热重载流程。
+8. 阅读主仓库 `docs/zh/dev/star/` 的变更。
+9. 更新本文件顶部的版本、提交号、链接与兼容性表。
+10. 更新 `metadata.yaml` 的 `astrbot_version` 约束。
+11. 在真实 AstrBot 实例做加载、配置保存、命令、图片、持久化和热重载验证。
 
 建议用固定提交链接记录结论，避免普通 `master` 链接日后漂移。更新本快照应单独创建中文文档提交。
