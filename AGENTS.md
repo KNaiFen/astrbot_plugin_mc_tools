@@ -9,17 +9,17 @@
 ## 开始任务
 
 1. 先读取本文件，以及 `.agents/context.md`、`.agents/decisions.md`、`.agents/open-items.md`。
-2. 涉及 AstrBot 接口时，再读取 `docs/astrbot-plugin-development.md`；涉及业务行为时读取 `docs/project-overview.md`。
+2. 涉及 AstrBot 接口时，再读取 `docs/astrbot-plugin-development.md`；涉及业务行为时读取 `docs/project-overview.md`；涉及趋势查询或图表时读取 `docs/grafana-trend-strategy.md`。
 3. 执行 `git status --short --branch`，确认现有改动并保留所有非本任务改动。
 4. 先定位最小改动面，再编辑；不要顺手重构无关代码。
 
 ## 项目约束
 
-- 这是 AstrBot 的 Minecraft Java 服务器状态查询插件，当前插件版本为 `v2.1.0`，SQLite schema 版本为 `3`。
+- 这是 AstrBot 的 Minecraft Java 服务器状态查询插件，当前插件版本为 `v2.2.0`，SQLite schema 版本为 `4`。
 - `main.py` 中的命令名称、参数语义和权限是用户可见契约；未获明确授权时保持兼容。
 - 持久数据位于 `StarTools.get_data_dir("astrbot_mcgetter") / "mcgetter.sqlite3"`。这个目录名与 `metadata.yaml` 的插件名不同，修改时必须提供数据迁移，禁止直接改名导致旧数据不可见。
 - 旧 JSON `2.3` 及更早格式只作为首次 SQLite 迁移来源；数据库存在后不得再写旧 JSON，迁移必须保持原子性、幂等性和旧文件只读。
-- 趋势数据使用 10/30/60 分钟最大值分层；修改压缩边界、桶主键或时间语义时必须提供迁移与回归测试。
+- 趋势数据使用 1/10/30/60 分钟最大值分层，边界为 24 小时、7 天和 30 天；修改压缩边界、桶主键或时间语义时必须提供迁移与回归测试。
 - 优先从 `astrbot.api.*` 导入公共接口，避免新增对 `astrbot.core.*` 内部模块的依赖。
 - 网络和文件操作保持异步；不要在事件循环中加入阻塞请求或长时间 CPU 工作。
 - 创建后台任务时必须保存句柄，并在 `terminate()` 中取消和等待任务结束，保证插件重载不会残留任务。
