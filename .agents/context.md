@@ -8,8 +8,8 @@
 
 ## 当前状态
 
-- 当前插件版本：`v2.2.0`。
-- SQLite schema：`4`。
+- 当前插件版本：`v2.3.0`。
+- SQLite schema：`5`。
 - 数据目录：`data/plugin_data/astrbot_mcgetter/`。
 - 正式数据库：`mcgetter.sqlite3`。
 - AstrBot 接口资料固定到 `4.26.7`、提交 `fed29848ca0b3912ab6a8200a10cd0f2cb080f85`。
@@ -19,9 +19,9 @@
 ## 架构摘要
 
 - `main.py`：9 个命令、统一会话 scope、SQLite 生命周期、实时查询、分钟采样和小时压缩调度。
-- `script/database.py`：四表 schema v4、scope 配额、唯一地址、CRUD、趋势事务、显示桶 MAX、分层压缩和旧 JSON 原子迁移。
+- `script/database.py`：五表 schema v5、scope 配额、唯一地址、CRUD、趋势与失败区间事务、显示桶 MAX、分层压缩和旧 JSON 原子迁移。
 - `script/mcdata_args.py`：`/mcdata` 参数兼容、单位与 365 天边界。
-- `script/trend_chart.py`：Grafana 式像素查询间隔、显示桶 MAX、阈值缺口、线性曲线、点密度、北京时间标签和紧凑调色板 PNG。
+- `script/trend_chart.py`：Grafana 式像素查询间隔、显示桶 MAX、显式与推断缺口、线性曲线、共线点精简、北京时间标签和紧凑调色板 PNG。
 - `script/get_server_info.py`：轻量 `mcstatus` 与单服查询时按需获取的 CSU 玩家列表。
 - `script/server_address.py`：服务器地址规范化、端口校验和最终非公网端点阻断。
 - `resource/NotoSansCJKsc-Regular.subset.otf`：OFL-1.1 的约 3.2 MiB 常用中文字体子集；许可证和来源见 `resource/README.md`。
@@ -33,9 +33,10 @@
 - 首次迁移严格支持 JSON `2.0` 至 `2.3`、旧顶层服务器和旧单服 `trend`；坏字段整体失败，旧文件原地只读保留。
 - 服务器 ID 在 scope 内单调递增且不复用。
 - 趋势当前 24 小时为 1 分钟、24 小时至 7 天为 10 分钟、7 天至 30 天为 30 分钟、30 天以上为永久 60 分钟最大值桶。
-- schema v4 以 `(scope_id, server_id, bucket_start, bucket_minutes)` 为趋势主键；旧粗粒度点不会被伪造为分钟数据，可与新点共存并由后续压缩归并。
+- schema v5 以 `(scope_id, server_id, bucket_start, bucket_minutes)` 为趋势主键；旧粗粒度点不会被伪造为分钟数据，可与新点共存并由后续压缩归并。
+- 连续查询失败使用 `trend_gaps` 半开区间永久保留；失败不写人数 0，下一次成功关闭区间，迟到事件不能重开已结束缺口。
 - 所有存储时间为 Unix 秒，显示为 `Asia/Shanghai`。
-- 删除服务器必须级联删除趋势数据。
+- 删除服务器必须级联删除趋势点和失败区间。
 - 运行时 scope 为 `session:{event.unified_msg_origin}`；旧纯群号 scope 首次访问时原子迁移，归属不明的旧空私聊 scope 不自动认领。
 
 ## 命令契约
@@ -49,7 +50,7 @@
 
 - `initialize()` 打开或迁移数据库，并启动保存句柄的后台任务。
 - 启动后立即轻量采样，随后按整分钟对齐；同地址跨 scope 去重，容量 16 的队列由 8 个 worker 消费，排队与查询共用 10 秒超时。
-- 采样轮次由锁防重叠；失败不写 0。
+- 采样轮次由锁防重叠；失败不写 0，而是打开或累计紧凑失败区间。
 - `terminate()` 先取消并等待任务，再关闭数据库连接。
 
 ## 约束
@@ -76,5 +77,5 @@
 - 单元测试：`python3 -m unittest discover -s tests -v`
 - 静态检查：`ruff check main.py script tests`
 - 覆盖数据库、迁移、命令、采样生命周期、参数和 PNG 渲染。
-- CI 使用 Python 3.10/3.12，并检查依赖、86 项测试、Ruff、编译和 16 MB 市场包上限；当前 Git 归档约 2.8 MiB。
+- CI 使用 Python 3.10/3.12，并检查依赖、91 项测试、Ruff、编译和 16 MB 市场包上限；当前 Git 归档约 2.8 MiB。
 - 真实 AstrBot 加载、权限、平台消息和热重载仍需外部测试环境。
