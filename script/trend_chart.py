@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import io
 import math
-from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +30,16 @@ class SampledPoint:
     target_timestamp: float
     count: int | None
     source_timestamp: int | None
+    source_resolution_minutes: int | None = None
+    segment_id: int | None = None
+
+
+@dataclass(frozen=True)
+class _SourcePoint:
+    timestamp: int
+    count: int
+    resolution_minutes: int
+    segment_id: int
 
 
 @dataclass(frozen=True)
@@ -60,13 +69,13 @@ def build_target_timestamps(
 
 
 def resample_nearest(
-    history: Sequence[tuple[int, int]],
+    history: Sequence[tuple[int, int] | tuple[int, int, int]],
     start_time: int,
     end_time: int,
     *,
     point_count: int = TARGET_POINT_COUNT,
 ) -> list[SampledPoint]:
-    """按等距目标时间选择最近数据，超过一个绘图间隔则保留缺口。"""
+    """按等距目标时间选择唯一的最近源桶，并保留真实采样缺口。"""
     targets = build_target_timestamps(
         start_time,
         end_time,
@@ -74,39 +83,73 @@ def resample_nearest(
     )
     interval = (end_time - start_time) / (point_count - 1)
 
-    deduplicated: dict[int, int] = {}
-    for timestamp, count in history:
+    deduplicated: dict[int, tuple[int, int]] = {}
+    for item in history:
+        if len(item) == 2:
+            timestamp, count = item
+            resolution_minutes = 0
+        elif len(item) == 3:
+            timestamp, count, resolution_minutes = item
+        else:
+            raise ValueError("历史点必须包含时间、人数和可选的桶粒度")
         normalized_timestamp = int(timestamp)
         normalized_count = max(0, int(count))
-        deduplicated[normalized_timestamp] = max(
-            deduplicated.get(normalized_timestamp, 0),
-            normalized_count,
-        )
-    source = sorted(deduplicated.items())
-    source_times = [timestamp for timestamp, _count in source]
-
-    sampled: list[SampledPoint] = []
-    for target in targets:
-        if not source:
-            sampled.append(SampledPoint(target, None, None))
-            continue
-
-        insertion = bisect_left(source_times, target)
-        candidates = []
-        if insertion > 0:
-            candidates.append(source[insertion - 1])
-        if insertion < len(source):
-            candidates.append(source[insertion])
-        nearest_timestamp, nearest_count = min(
-            candidates,
-            key=lambda point: (abs(point[0] - target), point[0]),
-        )
-        if abs(nearest_timestamp - target) <= interval:
-            sampled.append(
-                SampledPoint(target, nearest_count, nearest_timestamp)
+        normalized_resolution = max(0, int(resolution_minutes))
+        previous = deduplicated.get(normalized_timestamp)
+        if previous is None or normalized_count > previous[0]:
+            deduplicated[normalized_timestamp] = (
+                normalized_count,
+                normalized_resolution,
             )
-        else:
-            sampled.append(SampledPoint(target, None, None))
+
+    source_values = sorted(
+        (timestamp, count, resolution)
+        for timestamp, (count, resolution) in deduplicated.items()
+    )
+    source: list[_SourcePoint] = []
+    segment_id = -1
+    coverage_end: float | None = None
+    previous_resolution = 0
+    for timestamp, count, resolution in source_values:
+        half_bucket = resolution * 30
+        coverage_start = timestamp - half_bucket
+        allowed_gap = 0 if resolution > 0 and previous_resolution > 0 else interval
+        if coverage_end is None or coverage_start > coverage_end + allowed_gap:
+            segment_id += 1
+        coverage_end = max(
+            float(timestamp + half_bucket),
+            coverage_end if coverage_end is not None else float("-inf"),
+        )
+        source.append(
+            _SourcePoint(timestamp, count, resolution, segment_id)
+        )
+        previous_resolution = resolution
+
+    sampled = [SampledPoint(target, None, None) for target in targets]
+    candidates: list[tuple[float, int, int]] = []
+    for target_index, target in enumerate(targets):
+        for source_index, point in enumerate(source):
+            midpoint_distance = abs(point.timestamp - target)
+            half_bucket = point.resolution_minutes * 30
+            distance_to_coverage = max(0.0, midpoint_distance - half_bucket)
+            if distance_to_coverage <= interval:
+                candidates.append((midpoint_distance, target_index, source_index))
+
+    used_targets: set[int] = set()
+    used_sources: set[int] = set()
+    for _distance, target_index, source_index in sorted(candidates):
+        if target_index in used_targets or source_index in used_sources:
+            continue
+        nearest = source[source_index]
+        sampled[target_index] = SampledPoint(
+            targets[target_index],
+            nearest.count,
+            nearest.timestamp,
+            nearest.resolution_minutes or None,
+            nearest.segment_id,
+        )
+        used_targets.add(target_index)
+        used_sources.add(source_index)
     return sampled
 
 
@@ -163,7 +206,9 @@ def select_time_labels(
     for index in range(1, len(timestamps) - 1):
         candidate = make_label(index)
         if (
-            candidate.left >= selected[-1].right + min_gap
+            candidate.text != selected[-1].text
+            and candidate.text != last.text
+            and candidate.left >= selected[-1].right + min_gap
             and candidate.right <= last.left - min_gap
         ):
             selected.append(candidate)
@@ -283,7 +328,7 @@ def _fit_text(
 
 
 def generate_trend_chart_image(
-    history: Sequence[tuple[int, int]],
+    history: Sequence[tuple[int, int] | tuple[int, int, int]],
     server_name: str,
     *,
     start_time: int,
@@ -297,13 +342,19 @@ def generate_trend_chart_image(
         raise ValueError("趋势图画布至少为 720x420")
 
     duration_seconds = end_time - start_time
-    window_history = [
-        (int(timestamp), max(0, int(count)))
-        for timestamp, count in history
-        if start_time <= int(timestamp) <= end_time
-    ]
+    window_history: list[tuple[int, int] | tuple[int, int, int]] = []
+    for item in history:
+        timestamp = int(item[0])
+        count = max(0, int(item[1]))
+        resolution = max(0, int(item[2])) if len(item) == 3 else 0
+        half_bucket = resolution * 30
+        if timestamp + half_bucket < start_time or timestamp - half_bucket > end_time:
+            continue
+        window_history.append(
+            (timestamp, count, resolution) if resolution else (timestamp, count)
+        )
     sampled = resample_nearest(window_history, start_time, end_time)
-    real_maximum = max((count for _timestamp, count in window_history), default=0)
+    real_maximum = max((point[1] for point in window_history), default=0)
     valid_count = sum(point.count is not None for point in sampled)
     ticks, y_maximum = nice_y_ticks(real_maximum)
 
@@ -394,13 +445,15 @@ def generate_trend_chart_image(
 
     runs: list[list[tuple[float, float]]] = []
     current_run: list[tuple[float, float]] = []
+    current_segment: int | None = None
     for index, point in enumerate(sampled):
         if point.count is None:
-            if current_run:
-                runs.append(current_run)
-                current_run = []
             continue
+        if current_run and point.segment_id != current_segment:
+            runs.append(current_run)
+            current_run = []
         current_run.append((x_at(index), y_at(point.count)))
+        current_segment = point.segment_id
     if current_run:
         runs.append(current_run)
 

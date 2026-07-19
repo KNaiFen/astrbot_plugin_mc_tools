@@ -612,11 +612,19 @@ class MyPlugin(Star):
                     start_time,
                     end_time,
                 )
-                history = [
-                    (point.timestamp, point.count)
-                    for point in points
-                    if start_time <= point.timestamp <= end_time
-                ]
+                history: list[tuple[int, int, int]] = []
+                for point in points:
+                    resolution = max(
+                        0,
+                        int(getattr(point, "resolution_minutes", 0) or 0),
+                    )
+                    half_bucket = resolution * 30
+                    if (
+                        point.timestamp + half_bucket < start_time
+                        or point.timestamp - half_bucket > end_time
+                    ):
+                        continue
+                    history.append((point.timestamp, point.count, resolution))
                 if not history:
                     continue
                 has_history = True

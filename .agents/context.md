@@ -20,7 +20,7 @@
 - `main.py`：9 个命令、统一会话 scope、SQLite 生命周期、实时查询、分钟采样和小时压缩调度。
 - `script/database.py`：四表 schema v2、CRUD、趋势事务、分层压缩和旧 JSON 原子迁移。
 - `script/mcdata_args.py`：`/mcdata` 参数兼容、单位与 365 天边界。
-- `script/trend_chart.py`：固定 21 点、最近邻缺口、北京时间标签和防过冲曲线。
+- `script/trend_chart.py`：固定 21 点、分辨率感知的唯一桶匹配、真实缺口、北京时间标签和防过冲曲线。
 - `script/get_server_info.py`：轻量 `mcstatus` 与单服查询时按需获取的 CSU 玩家列表。
 - `script/json_operate.py`、`script/get_img.py`：不再被当前入口引用的 `v1.x` 遗留模块。
 

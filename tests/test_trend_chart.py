@@ -49,6 +49,51 @@ class TrendChartTests(unittest.TestCase):
         self.assertIsNone(sampled[4].count)
         self.assertEqual(sampled[10].count, 7)
 
+    def test_short_window_uses_each_ten_minute_bucket_only_once(self):
+        history = [
+            (300 + index * 600, index, 10)
+            for index in range(7)
+        ]
+
+        sampled = resample_nearest(history, 0, 3600)
+        valid = [point for point in sampled if point.count is not None]
+
+        self.assertEqual(len(valid), 7)
+        self.assertEqual(
+            len({point.source_timestamp for point in valid}),
+            len(valid),
+        )
+        self.assertEqual({point.segment_id for point in valid}, {0})
+
+    def test_missing_database_bucket_creates_real_curve_break(self):
+        history = [
+            (300, 1, 10),
+            (900, 2, 10),
+            (2100, 4, 10),
+            (2700, 5, 10),
+        ]
+
+        sampled = resample_nearest(history, 0, 3600)
+        segment_ids = [
+            point.segment_id
+            for point in sampled
+            if point.count is not None
+        ]
+
+        self.assertEqual(segment_ids, [0, 0, 1, 1])
+
+    def test_long_window_downsampling_keeps_continuous_source_segment(self):
+        history = [
+            (index * 1800 + 900, index % 10, 30)
+            for index in range(7 * 48)
+        ]
+
+        sampled = resample_nearest(history, 0, 7 * 24 * 3600)
+        valid = [point for point in sampled if point.count is not None]
+
+        self.assertEqual(len(valid), TARGET_POINT_COUNT)
+        self.assertEqual({point.segment_id for point in valid}, {0})
+
     def test_monotone_curve_never_overshoots_adjacent_values(self):
         source = [(0.0, 0.0), (10.0, 100.0), (20.0, 90.0), (30.0, 200.0)]
         curve = _monotone_curve_points(source, samples_per_segment=20)
@@ -88,6 +133,28 @@ class TrendChartTests(unittest.TestCase):
         self.assertIn("02-02", labels[-1].text)
         for previous, following in zip(labels, labels[1:]):
             self.assertLessEqual(previous.right + 12, following.left)
+
+    def test_long_range_axis_does_not_repeat_same_day_label(self):
+        start = int(datetime(2026, 1, 1, 0, tzinfo=SHANGHAI).timestamp())
+        end = start + 10 * 24 * 3600
+        timestamps = build_target_timestamps(start, end)
+        positions = [80 + index * 44 for index in range(TARGET_POINT_COUNT)]
+        image = Image.new("RGB", (1000, 120))
+        draw = ImageDraw.Draw(image)
+
+        labels = select_time_labels(
+            timestamps,
+            positions,
+            duration_seconds=end - start,
+            draw=draw,
+            font=_load_font(12),
+            left_bound=80,
+            right_bound=960,
+            min_gap=12,
+        )
+
+        texts = [label.text for label in labels]
+        self.assertEqual(len(texts), len(set(texts)))
 
     def test_png_is_decodable_nonempty_and_has_expected_dimensions(self):
         start = int(datetime(2026, 7, 18, 12, tzinfo=SHANGHAI).timestamp())

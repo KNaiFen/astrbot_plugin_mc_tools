@@ -394,7 +394,13 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_default_window_renders_only_servers_with_data(self):
         async def trend_points(_scope, server_id, _start, _end):
             if server_id == 9:
-                return [types.SimpleNamespace(timestamp=99_000, count=4)]
+                return [
+                    types.SimpleNamespace(
+                        timestamp=99_000,
+                        count=4,
+                        resolution_minutes=10,
+                    )
+                ]
             return []
 
         self.plugin.database.get_trend_points.side_effect = trend_points
@@ -410,7 +416,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(results, [["chart"]])
         render.assert_called_once_with(
-            [(99_000, 4)],
+            [(99_000, 4, 10)],
             "九号服",
             start_time=13_600,
             end_time=100_000,
@@ -422,7 +428,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.database.get_all_servers.return_value = {"14": server}
         self.plugin.database.get_server.return_value = server
         self.plugin.database.get_trend_points.return_value = [
-            types.SimpleNamespace(timestamp=99_000, count=5)
+            types.SimpleNamespace(timestamp=99_000, count=5, resolution_minutes=10)
         ]
 
         with (
@@ -436,7 +442,13 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_numeric_argument_is_all_server_hours_when_id_is_absent(self):
         async def trend_points(_scope, server_id, _start, _end):
-            return [types.SimpleNamespace(timestamp=99_000, count=server_id)]
+            return [
+                types.SimpleNamespace(
+                    timestamp=99_000,
+                    count=server_id,
+                    resolution_minutes=10,
+                )
+            ]
 
         self.plugin.database.get_trend_points.side_effect = trend_points
         with (
@@ -459,7 +471,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_all_server_render_failure_does_not_hide_other_images(self):
         self.plugin.database.get_trend_points.return_value = [
-            types.SimpleNamespace(timestamp=99_000, count=4)
+            types.SimpleNamespace(timestamp=99_000, count=4, resolution_minutes=10)
         ]
         with (
             patch.object(MAIN.time, "time", return_value=100_000),
@@ -477,7 +489,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
         selected = self.servers["9"]
         self.plugin.database.get_server.return_value = selected
         self.plugin.database.get_trend_points.return_value = [
-            types.SimpleNamespace(timestamp=90_000, count=6)
+            types.SimpleNamespace(timestamp=90_000, count=6, resolution_minutes=10)
         ]
         status_query = AsyncMock()
         with (
@@ -498,6 +510,34 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
         results = await collect_results(self.plugin.mcdata(self.event, "9", "7d"))
 
         self.assertEqual(results, ["指定时段内暂无该服务器的趋势数据。"])
+
+    async def test_bucket_overlapping_window_edge_is_included(self):
+        self.plugin.database.get_server.return_value = self.servers["9"]
+        self.plugin.database.get_trend_points.return_value = [
+            types.SimpleNamespace(
+                timestamp=13_400,
+                count=6,
+                resolution_minutes=10,
+            )
+        ]
+        with (
+            patch.object(MAIN.time, "time", return_value=100_000),
+            patch.object(
+                MAIN,
+                "generate_trend_chart_image",
+                return_value="chart",
+            ) as render,
+        ):
+            results = await collect_results(self.plugin.mcdata(self.event, "9"))
+
+        self.assertEqual(results, [["chart"]])
+        render.assert_called_once_with(
+            [(13_400, 6, 10)],
+            "九号服",
+            start_time=13_600,
+            end_time=100_000,
+            range_label="24 小时",
+        )
 
     async def test_invalid_or_oversized_range_is_not_silently_clamped(self):
         results = await collect_results(self.plugin.mcdata(self.event, "9", "366d"))
