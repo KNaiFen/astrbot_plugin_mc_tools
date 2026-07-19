@@ -13,7 +13,7 @@
 - [x] 拆分轻量分钟采样与按需玩家详情，修正并发排队超时。
 - [x] 按数据分辨率修正趋势图取点、真实缺口和坐标标签。
 - [x] 增加地址策略、scope 配额、有界采样队列及输出上限。
-- [ ] 声明时区依赖与 AstrBot/Python 兼容边界。
+- [x] 声明时区依赖与 AstrBot/Python 兼容边界。
 - [ ] 替换无明确再分发授权的字体，删除确认无引用的遗留模块。
 - [ ] 增加 CI、AstrBot 命令契约测试并同步最终文档。
 
@@ -36,4 +36,3 @@
 - [ ] 确认没有外部依赖后删除未引用的 `script/json_operate.py` 和 `script/get_img.py`。
 - [ ] 精简 `get_server_status()` 返回字段，避免分钟采样处理不再使用的状态图片数据。
 - [ ] 优化或裁剪约 21 MiB 的字体，为官方市场 16 MB 打包限制保留余量。
-- [ ] 确定最低 Python 与 AstrBot 版本，并在 `metadata.yaml` 增加 `astrbot_version`。

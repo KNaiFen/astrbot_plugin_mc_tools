@@ -166,10 +166,13 @@ schema v1/v2 会在启动时原地升级到 v3：数据表和记录保持不变�
 
 ## 依赖
 
-- `aiosqlite >= 0.21.0`：异步 SQLite。
-- `mcstatus`：Minecraft Java 状态查询。
-- `aiohttp`：CSU 定制玩家列表请求。
-- `Pillow >= 9.1.0`：趋势图渲染与 LANCZOS 下采样。
+- Python `>=3.10`：代码使用 PEP 604 联合类型和内置泛型。
+- AstrBot `>=4.16.0,<5.0.0`：`metadata.yaml` 的加载兼容范围；接口测试基线为 `4.26.7`。
+- `aiosqlite >= 0.21.0,<1`：异步 SQLite。
+- `mcstatus >= 14.0.0,<15`：Minecraft Java 状态与异步 SRV 查询。
+- `aiohttp >= 3.9.0,<4`：CSU 定制玩家列表请求。
+- `Pillow >= 9.1.0,<13`：趋势图渲染与 LANCZOS 下采样。
+- `tzdata >= 2025.2`：Windows 和精简镜像中的 `Asia/Shanghai` IANA 时区数据。
 
 ## 验证
 

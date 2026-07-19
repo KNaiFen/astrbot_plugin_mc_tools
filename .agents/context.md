@@ -13,6 +13,7 @@
 - 数据目录：`data/plugin_data/astrbot_mcgetter/`。
 - 正式数据库：`mcgetter.sqlite3`。
 - AstrBot 接口资料固定到 `4.26.7`、提交 `fed29848ca0b3912ab6a8200a10cd0f2cb080f85`。
+- 运行范围：Python `>=3.10`，AstrBot `>=4.16.0,<5.0.0`；`tzdata` 保证精简环境可加载北京时间。
 - 当前环境没有配置 Git 用户身份；自动化提交使用单次身份 `Codex <codex@localhost>`，不修改用户或全局配置。
 
 ## 架构摘要

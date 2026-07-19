@@ -242,7 +242,9 @@ await self.delete_kv_data("key")
 | `StarTools.get_data_dir("astrbot_mcgetter")` | 存在 | 视为历史数据契约，改名必须迁移 |
 | `@register(...)` | 仍可用但已废弃 | 在兼容性重构中移除，元数据以 `metadata.yaml` 为准 |
 | `astrbot.core.message.components` | 内部路径可用 | 改为 `astrbot.api.message_components` |
-| 构造函数内 `create_task()` | Python 可运行 | 移至 `initialize()` 并在 `terminate()` 取消 |
+| 构造函数内 `create_task()` | Python 可运行 | 已移至 `initialize()` 并在 `terminate()` 取消 |
+
+本项目当前在 `metadata.yaml` 声明 `astrbot_version: ">=4.16.0,<5.0.0"`，并以 `4.26.7` 做源码核对和命令契约测试；进入 AstrBot 5.x 前必须重新完成本文件末尾的升级检查表。
 
 ## 开发与调试
 
