@@ -99,7 +99,7 @@ class GroupSharingTests(unittest.TestCase):
                         "100",
                         [" 101 ", "102"],
                         notify=True,
-                        notification_groups=["102", " 101 ", "102"],
+                        notification_groups=["100", "102", " 101 ", "102"],
                         notification_servers=["14", 9, "14"],
                     )
                 ]
@@ -109,8 +109,32 @@ class GroupSharingTests(unittest.TestCase):
         configured = resolver.share_for_main("100")
         self.assertIsNotNone(configured)
         self.assertTrue(configured.notify_player_changes_enabled)
-        self.assertEqual(configured.notification_group_ids, ("102", "101"))
+        self.assertEqual(configured.notification_group_ids, ("100", "102", "101"))
         self.assertEqual(configured.notification_server_ids, (14, 9))
+
+    def test_main_group_can_be_only_notification_target_without_children(self):
+        resolver = GroupSharingResolver.from_config(
+            {
+                "shared_group_sets": [
+                    share(
+                        "100",
+                        notify=True,
+                        notification_groups=["100"],
+                        notification_servers=[9],
+                    )
+                ]
+            }
+        )
+
+        route = resolver.notification_route_for_scope(
+            "session:adapter-a:GroupMessage:100"
+        )
+
+        self.assertEqual(resolver.shares[0].child_group_ids, ())
+        self.assertEqual(
+            route.unified_msg_origins,
+            ("adapter-a:GroupMessage:100",),
+        )
 
     def test_notification_routes_keep_adapter_isolation(self):
         resolver = GroupSharingResolver.from_config(
@@ -120,7 +144,7 @@ class GroupSharingTests(unittest.TestCase):
                         "100",
                         ["101", "102"],
                         notify=True,
-                        notification_groups=["101", "102"],
+                        notification_groups=["100", "101", "102"],
                         notification_servers=[9],
                     )
                 ]
@@ -138,6 +162,7 @@ class GroupSharingTests(unittest.TestCase):
         self.assertEqual(
             first.unified_msg_origins,
             (
+                "adapter-a:GroupMessage:100",
                 "adapter-a:GroupMessage:101",
                 "adapter-a:GroupMessage:102",
             ),
@@ -145,6 +170,7 @@ class GroupSharingTests(unittest.TestCase):
         self.assertEqual(
             second.unified_msg_origins,
             (
+                "adapter-b:GroupMessage:100",
                 "adapter-b:GroupMessage:101",
                 "adapter-b:GroupMessage:102",
             ),
@@ -281,7 +307,7 @@ class GroupSharingTests(unittest.TestCase):
                         )
                     ]
                 },
-                "不属于绑定子群",
+                "既不是当前 Q 群也不属于绑定子群",
             ),
             (
                 {

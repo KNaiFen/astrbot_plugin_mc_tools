@@ -31,13 +31,13 @@
           "notify_player_changes_enabled": {
             "type": "bool",
             "description": "通报服务器进出消息",
-            "hint": "开启后，仅在服务器在线人数变化时额外查询玩家名单并向指定子群通报。",
+            "hint": "开启后，仅在服务器在线人数变化时额外查询玩家名单并向指定群通报。",
             "default": false
           },
           "notification_group_ids": {
             "type": "list",
             "description": "通报群号",
-            "hint": "开启通报后必填，可填写多个；每个群号都必须已经列入绑定子群。",
+            "hint": "开启通报后必填，可填写多个；可以填写当前 Q 群号或已经列入绑定子群的群号。",
             "default": []
           },
           "notification_server_ids": {

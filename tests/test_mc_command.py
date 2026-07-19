@@ -1179,7 +1179,7 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         configure_player_notifications(
             self.plugin,
             server_ids=(14, 9),
-            notification_groups=("10001", "10002"),
+            notification_groups=("10000", "10001"),
         )
         scope_id = "session:adapter-a:GroupMessage:10000"
         self.plugin.database.get_all_server_targets.return_value = [
@@ -1244,8 +1244,8 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             messages,
             {
+                "adapter-a:GroupMessage:10000": expected,
                 "adapter-a:GroupMessage:10001": expected,
-                "adapter-a:GroupMessage:10002": expected,
             },
         )
 

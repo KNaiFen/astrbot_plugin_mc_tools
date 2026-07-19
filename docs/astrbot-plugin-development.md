@@ -133,7 +133,7 @@ class ConfigPlugin(Star):
 - `display_item`：在折叠条目中显示 Q 群号，便于区分多套群功能配置。
 - `default`：未配置时 `shared_group_sets=[]`，保持旧版逐会话隔离行为。
 
-本项目为兼容既有配置继续使用根键 `shared_group_sets` 和模板键 `main_group`，但 WebUI 显示为“群额外功能配置”和“Q 群额外功能”。`child_group_ids` 默认空列表，不是必填项；玩家通报使用独立布尔开关及两个列表字段，跨字段约束由插件构造函数中的同步解析器校验。Dashboard schema 只负责字段形状和默认值，不能验证“通知群必须属于绑定子群”或“服务器 ID 是否存在于某个平台 scope”。
+本项目为兼容既有配置继续使用根键 `shared_group_sets` 和模板键 `main_group`，但 WebUI 显示为“群额外功能配置”和“Q 群额外功能”。`child_group_ids` 默认空列表，不是必填项；玩家通报使用独立布尔开关及两个列表字段，跨字段约束由插件构造函数中的同步解析器校验。Dashboard schema 只负责字段形状和默认值，不能验证“通知群必须是当前 Q 群或其绑定子群”或“服务器 ID 是否存在于某个平台 scope”。
 
 AstrBot `4.26.7` 的 Dashboard 在配置格式校验并保存后，会调用 `plugin_manager.reload(plugin_name)` 热重载插件。插件应在构造函数中完成同步配置校验，在 `initialize()` 中建立依赖数据库的运行状态；不要自行监听或重复写入 AstrBot 配置文件。
 

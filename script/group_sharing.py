@@ -186,11 +186,15 @@ class GroupSharingResolver:
                     raise GroupSharingConfigError(
                         f"{entry_path} 开启通报后至少需要一个服务器 ID"
                     )
-                unbound_groups = sorted(set(notification_groups) - set(children))
-                if unbound_groups:
-                    joined = "、".join(unbound_groups)
+                allowed_notification_groups = set(children) | {main_group_id}
+                invalid_notification_groups = sorted(
+                    set(notification_groups) - allowed_notification_groups
+                )
+                if invalid_notification_groups:
+                    joined = "、".join(invalid_notification_groups)
                     raise GroupSharingConfigError(
-                        f"{entry_path} 的通报群 {joined} 不属于绑定子群"
+                        f"{entry_path} 的通报群 {joined} "
+                        "既不是当前 Q 群也不属于绑定子群"
                     )
             if main_group_id in seen_main_groups:
                 raise GroupSharingConfigError(f"主群 {main_group_id} 被重复配置")
