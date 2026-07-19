@@ -21,7 +21,7 @@
 - `main.py`：9 个命令、统一会话 scope、SQLite 生命周期、实时查询、分钟采样和小时压缩调度。
 - `script/database.py`：四表 schema v3、scope 配额、唯一地址、CRUD、趋势事务、分层压缩和旧 JSON 原子迁移。
 - `script/mcdata_args.py`：`/mcdata` 参数兼容、单位与 365 天边界。
-- `script/trend_chart.py`：固定 21 点、分辨率感知的唯一桶匹配、真实缺口、北京时间标签和防过冲曲线。
+- `script/trend_chart.py`：固定 21 点、分辨率感知的唯一桶匹配、真实缺口、北京时间标签、防过冲曲线和紧凑调色板 PNG。
 - `script/get_server_info.py`：轻量 `mcstatus` 与单服查询时按需获取的 CSU 玩家列表。
 - `script/server_address.py`：服务器地址规范化、端口校验和最终非公网端点阻断。
 - `resource/NotoSansCJKsc-Regular.subset.otf`：OFL-1.1 的约 3.2 MiB 常用中文字体子集；许可证和来源见 `resource/README.md`。

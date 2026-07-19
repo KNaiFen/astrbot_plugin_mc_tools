@@ -187,6 +187,8 @@ class TrendChartTests(unittest.TestCase):
         self.assertEqual(image.format, "PNG")
         self.assertEqual(image.size, (1000, 520))
         self.assertGreater(len(payload), 10_000)
+        self.assertLess(len(encoded.encode("ascii")), 64 * 1024)
+        self.assertEqual(image.mode, "P")
         self.assertIsNotNone(image.getbbox())
         self.assertGreater(len(image.getcolors(maxcolors=1_000_000)), 20)
 

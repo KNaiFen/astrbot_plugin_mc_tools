@@ -16,6 +16,7 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 TARGET_POINT_COUNT = 21
 SHORT_RANGE_SECONDS = 7 * 24 * 60 * 60
 RENDER_SCALE = 2
+OUTPUT_PALETTE_COLORS = 64
 BUNDLED_FONT_PATH = (
     Path(__file__).resolve().parent.parent
     / "resource"
@@ -342,7 +343,7 @@ def generate_trend_chart_image(
     width: int = 1000,
     height: int = 520,
 ) -> str:
-    """生成固定 21 点、缺口断线的在线人数趋势 PNG，并返回 Base64。"""
+    """生成固定 21 点、缺口断线的紧凑趋势 PNG，并返回 Base64。"""
     if width < 720 or height < 420:
         raise ValueError("趋势图画布至少为 720x420")
 
@@ -488,6 +489,11 @@ def generate_trend_chart_image(
         (width, height),
         Image.Resampling.LANCZOS,
     )
+    output = output.quantize(
+        colors=OUTPUT_PALETTE_COLORS,
+        method=Image.Quantize.MEDIANCUT,
+        dither=Image.Dither.NONE,
+    )
     buffer = io.BytesIO()
-    output.save(buffer, format="PNG")
+    output.save(buffer, format="PNG", optimize=True)
     return base64.b64encode(buffer.getvalue()).decode("ascii")

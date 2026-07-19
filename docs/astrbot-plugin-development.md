@@ -197,7 +197,7 @@ Comp.Image.fromFileSystem("/absolute/path/image.png")
 Comp.Image.fromBase64(png_base64)
 ```
 
-AstrBot 4.26.7 的 `Image.fromBase64()` 会自行添加 `base64://` 前缀，因此传入裸 Base64 字符串即可。本项目两个渲染器当前都返回裸 Base64，行为匹配。
+AstrBot 4.26.7 的 `Image.fromBase64()` 会自行添加 `base64://` 前缀，因此传入裸 Base64 字符串即可。本项目趋势图渲染器返回裸 Base64，行为匹配。该版本的 `aiocqhttp` 适配器会对 `Image` 统一调用 `convert_to_base64()`，即使组件最初来自本地路径或 URL，最终仍以内联 Base64 交给 OneBot；切换图片构造函数不能降低协议载荷，需在图片编码阶段控制体积。
 
 ## 插件数据目录
 

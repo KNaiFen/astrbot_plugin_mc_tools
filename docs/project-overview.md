@@ -18,7 +18,7 @@
 | `main.py` | 9 个命令、插件生命周期、实时查询、去重采样和小时压缩调度 |
 | `script/database.py` | SQLite schema、CRUD、状态与趋势事务、分层压缩、旧 JSON 原子迁移 |
 | `script/mcdata_args.py` | `/mcdata` 时间范围、单位、上限和单参数 ID 歧义解析 |
-| `script/trend_chart.py` | 21 点最近邻采样、缺口断线、曲线与坐标轴 PNG 渲染 |
+| `script/trend_chart.py` | 21 点最近邻采样、缺口断线、曲线与紧凑调色板 PNG 渲染 |
 | `script/get_server_info.py` | 轻量 `mcstatus` 查询、最终端点校验与按需 CSU 玩家列表 HTTP 请求 |
 | `script/server_address.py` | 域名/IP/端口规范化及非公网地址阻断 |
 | `resource/NotoSansCJKsc-Regular.subset.otf` | OFL-1.1 的 GB2312 常用中文趋势图字体子集 |
@@ -161,7 +161,7 @@ schema v1/v2 会在启动时原地升级到 v3：数据表和记录保持不变�
 6. Y 轴从 0 开始并使用友好整数刻度。
 7. X 轴使用 `Asia/Shanghai`，短范围显示月日与时分，长范围显示月日。
 8. 标签按实际字体宽度贪心选择，去除相同日期文字，首尾强制保留且保持间距。
-9. Pillow 在 2 倍画布上绘制后使用 LANCZOS 下采样；渲染通过 `asyncio.to_thread()` 移出事件循环。
+9. Pillow 在 2 倍画布上绘制后使用 LANCZOS 下采样，再量化为 64 色无抖动调色板 PNG 并优化压缩；渲染通过 `asyncio.to_thread()` 移出事件循环。
 
 ## 依赖
 
@@ -191,7 +191,7 @@ ruff check main.py script tests
 - `/mc` 输出、手动趋势记录和十天清理调用边界。
 - 启动/卸载、立即采样、分钟对齐、地址去重、并发、超时和防重叠。
 - `/mcdata` 默认值、单位、大小写、ID 歧义、非法输入和 365 天边界。
-- 21 点最近邻、缺口、防过冲、北京时间、标签间距和 PNG 解码。
+- 21 点最近邻、缺口、防过冲、北京时间、标签间距、PNG 解码和 Base64 载荷上限。
 - 10 分钟桶短窗口唯一匹配、真实缺桶断线、长窗口降采样连续性和重复日期过滤。
 - AstrBot 4.26.7 冻结命令参数规则、必填缺参、`/mcdata 14` 默认值转换和布尔参数。
 - GitHub Actions 在 Python 3.10/3.12 执行依赖、测试、Ruff、编译和 16 MB 包体积门禁。
@@ -201,3 +201,4 @@ ruff check main.py script tests
 1. 仓库没有内置 AstrBot 实例，真实插件加载、权限、消息链和热重载尚未自动化冒烟。
 2. 旧版空私聊 scope 的数据归属不可恢复，需要由维护者结合部署记录手动确认后再迁移。
 3. 内置字体是 GB2312 常用中文子集，生僻汉字可能回退为空白字形；更新字形范围时需要重新核对市场包体积。
+4. NapCat 的 `retcode=1200` 是协议端发送超时，也可能由 QQ 网络、账号状态或 NapCat 版本触发；紧凑 PNG 只能降低图片上传耗时，不能替代协议端排障。
