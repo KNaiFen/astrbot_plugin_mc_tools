@@ -1,146 +1,182 @@
 # 项目结构与运行机制
 
-## 基线
+## 当前基线
 
 - 项目：`astrbot_mcgetter_enhanced`
-- 类型：AstrBot 插件
-- 插件元数据版本：`v1.5.0`
-- 代码装饰器版本：`1.5.0`
-- JSON 数据版本：`2.3`
-- 接手日期：2026-07-19
-- 初始代码提交：见 Git 历史中的 `chore: 建立项目代码基线`
+- 类型：AstrBot Minecraft Java 服务器插件
+- 插件版本：`v2.0.0`
+- SQLite schema：`1`
+- AstrBot 接口资料：`4.26.7`，提交 `fed29848ca0b3912ab6a8200a10cd0f2cb080f85`
+- 旧数据来源：JSON `2.3` 及更早格式，仅用于首次迁移
 
-本文件描述接手时的现有行为，不等同于理想设计。后续变更应同步更新这里和 `.agents/` 中的持久状态。
+`v2.0.0` 将运行时存储从逐群 JSON 改为插件专属 SQLite，并将整点柱状图改为分钟采样的趋势曲线图。
 
 ## 文件职责
 
 | 路径 | 职责 |
 | --- | --- |
-| `main.py` | 插件注册、命令处理、AstrBot 消息回复、数据目录选择、每小时后台采样 |
-| `script/get_server_info.py` | 使用 `mcstatus` 查询 Java 服务器，并处理一个 CSU 定制玩家接口 |
-| `script/get_img.py` | 生成服务器状态 PNG，返回裸 Base64 字符串 |
-| `script/bar_chart.py` | 将小时在线人数历史渲染成柱状图 PNG，返回裸 Base64 字符串 |
-| `script/json_operate.py` | JSON 初始化、迁移、原子写入、服务器 CRUD、趋势历史和自动清理 |
-| `resource/default_icon.png` | 64x64 默认服务器图标 |
-| `resource/msyh.ttf` | 中文字体，约 21 MiB |
-| `metadata.yaml` | AstrBot 插件唯一名、描述、版本、作者和仓库地址 |
-| `requirements.txt` | 插件第三方依赖声明 |
-| `tests/test_mc_command.py` | 使用标准库接口桩验证 `/mc` 的文字输出、单服选择和状态记录 |
+| `main.py` | 9 个命令、插件生命周期、实时查询、去重采样和小时压缩调度 |
+| `script/database.py` | SQLite schema、CRUD、状态与趋势事务、分层压缩、旧 JSON 原子迁移 |
+| `script/mcdata_args.py` | `/mcdata` 时间范围、单位、上限和单参数 ID 歧义解析 |
+| `script/trend_chart.py` | 21 点最近邻采样、缺口断线、曲线与坐标轴 PNG 渲染 |
+| `script/get_server_info.py` | `mcstatus` 查询与 CSU 特例玩家列表 HTTP 请求 |
+| `script/json_operate.py` | `v1.x` 遗留 JSON 模块；当前入口不再导入或调用 |
+| `script/get_img.py` | `v1.x` 遗留状态图片模块；当前 `/mc` 不再调用 |
+| `resource/msyh.ttf` | 趋势图中文字体 |
+| `tests/` | 数据库、迁移、命令、采样生命周期、参数和图表测试 |
+
+遗留模块保留不代表运行时仍会更新 JSON；当前持久化入口只有 `McDatabase`。
 
 ## 命令契约
 
-| 命令 | 参数 | 当前权限 | 行为 |
+| 命令 | 参数 | 权限 | 行为 |
 | --- | --- | --- | --- |
-| `/mchelp` | 无 | 所有人 | 返回文本帮助 |
-| `/mc` | 可选名称或 ID | 所有人 | 无参数时一服一行返回名称与在线人数；指定单服时额外返回玩家名单 |
-| `/mcadd` | 名称、地址、可选 `force` | 管理员 | 校验地址和连通性后添加服务器 |
+| `/mchelp` | 无 | 所有人 | 返回文字帮助 |
+| `/mc` | 可选名称或 ID | 所有人 | 全服文字摘要；指定单服时附玩家名称 |
+| `/mcadd` | 名称、地址、可选 `force` | 管理员 | 校验并添加服务器 |
 | `/mcget` | 名称或 ID | 管理员 | 返回服务器地址 |
-| `/mcdel` | 名称或 ID | 管理员 | 删除服务器 |
-| `/mcup` | 名称或 ID、可选新名称、可选新地址 | 管理员 | 更新服务器信息 |
+| `/mcdel` | 名称或 ID | 管理员 | 删除服务器并级联删除趋势 |
+| `/mcup` | 名称或 ID、可选新名称、新地址 | 管理员 | 更新服务器配置 |
 | `/mclist` | 无 | 所有人 | 列出服务器 ID、名称和地址 |
-| `/mccleanup` | 无 | 管理员 | 手动删除十天没有成功记录的服务器 |
-| `/mcdata` | 可选名称或 ID、可选小时数 | 所有人 | 查询当前可达性并返回最近 1 至 168 小时柱状图 |
+| `/mccleanup` | 无 | 管理员 | 删除十天未成功查询的服务器 |
+| `/mcdata` | 可选名称或 ID、可选时间范围 | 所有人 | 返回固定窗口内的趋势曲线图 |
 
-命令参数由 AstrBot 根据处理函数签名解析。`/mcdata` 另有兼容逻辑：单个纯数字参数优先匹配服务器 ID；没有该 ID 时才视为小时数。
+`/mcdata` 默认 `24h`，支持无单位小时、`h`、`d` 和大小写单位，最大 `365d`。单个纯数字若匹配服务器 ID，则按单服处理；否则作为全服小时数。
 
-## 主流程
+## 生命周期
 
-### 状态查询
+### 初始化
 
-1. `main.py` 从事件读取 `group_id`。
-2. `StarTools.get_data_dir("astrbot_mcgetter")` 返回插件数据目录。
-3. `read_json()` 创建或读取 `{group_id}.json`，必要时迁移旧格式或恢复损坏文件。
-4. `get_server_status()` 通过 `mcstatus.JavaServer.async_lookup()` 和 `async_status()` 查询状态。
-5. `/mc` 把全服结果合并为一条多行文字；指定单服时追加玩家名单。
-6. 成功或失败状态写回 JSON；成功时也追加当前小时人数。
-7. 只有无参数全服查询会执行自动清理；`/mcdata` 仍使用 Pillow 输出柱状图图片。
+1. `initialize()` 获取 `StarTools.get_data_dir("astrbot_mcgetter")`。
+2. `McDatabase.open_or_migrate()` 打开数据库；数据库不存在时先迁移旧 JSON。
+3. 创建采样锁和容量为 8 的查询信号量。
+4. 保存 `_sampling_loop()` 的任务句柄并启动。循环第一步立即采样。
 
-### 后台采样
+初始化或迁移失败会继续向上抛出，插件不会带着部分数据库运行。
 
-插件构造函数通过 `asyncio.create_task()` 启动 `_bar_data_loop()`。循环会：
+### 卸载
 
-1. 扫描数据目录中的所有 `*.json`。
-2. 建立 `host -> [(json_path, server_id)]` 映射，使相同地址每轮只查询一次。
-3. 把查询结果写回所有引用该地址的群组文件。
-4. 睡眠到下一个整点；异常时等待 300 秒重试。
+1. `terminate()` 取消采样任务。
+2. 等待任务结束，事务取消路径会显式回滚。
+3. 关闭 `aiosqlite` 连接并清空实例引用。
 
-当前没有 `terminate()` 取消该任务。插件热重载或停用后，旧任务可能继续运行，这是优先生命周期风险。
+这个顺序避免热重载残留旧采样任务或在连接关闭后继续写入。
 
-## 数据模型
+## SQLite 数据模型
 
-运行时文件位于 AstrBot 数据目录下的：
+正式数据库：
 
 ```text
-data/plugin_data/astrbot_mcgetter/{group_id}.json
+data/plugin_data/astrbot_mcgetter/mcgetter.sqlite3
 ```
 
-主要结构：
+连接设置：
 
-```json
-{
-  "version": "2.3",
-  "next_id": 2,
-  "last_cleanup": null,
-  "servers": {
-    "1": {
-      "id": 1,
-      "name": "示例服",
-      "host": "mc.example.com:25565",
-      "created_time": 1750000000,
-      "last_success_time": 1750000000,
-      "last_failed_time": null,
-      "failed_count": 0
-    }
-  },
-  "trends": {
-    "1": {
-      "history": [
-        {"ts": 1750000000, "count": 3}
-      ]
-    }
-  }
-}
-```
+- `journal_mode=WAL`
+- `synchronous=NORMAL`
+- `foreign_keys=ON`
+- `busy_timeout=5000`
 
-- ID 单调递增，删除后不复用。
-- 趋势时间戳按整点归一化，每个服务器最多保留 168 条。
-- 自动清理使用 `last_success_time` 与最新趋势时间中的较大值。
-- 写入采用同进程路径锁、临时文件和 `os.replace()` 原子替换。
-- 旧版“服务器名称作为顶层键”和旧版单服 `trend` 结构会自动迁移。
+### `meta`
 
-## 依赖与外部系统
+键值元数据，包括 schema 版本、旧数据导入时间和最近压缩时间。
 
-- `mcstatus`：Minecraft Java 服务器查询。
-- `aiohttp`：CSU 定制玩家列表 HTTP 请求。
-- `Pillow`：图片与柱状图渲染。
-- `aiofiles`：JSON 异步读写；代码直接使用，但当前未写入插件 `requirements.txt`，实际依赖 AstrBot 环境间接提供。
-- `https://map.magicalsheep.cn/tiles/players.json`：仅当地址严格等于 `csu-mc.org` 时调用。
+### `scopes`
 
-## 已知风险与待验证点
+以 `scope_id` 为主键，保存每个群范围的 `next_id` 和 `last_cleanup`。服务器 ID 在 scope 内单调递增。
 
-这些是接手时的基线事实，不表示已经在初始化任务中修复：
+### `servers`
 
-1. 后台任务没有在 `terminate()` 中取消，热重载可能出现重复采样。
-2. `@register(...)` 在 AstrBot 4.26.7 源码中已标记废弃。
-3. 消息组件从 `astrbot.core.message.components` 内部路径导入；公共入口是 `astrbot.api.message_components`。
-4. JSON 锁只覆盖单次写入，没有覆盖完整的“读、修改、写”事务；并发更新可能相互覆盖。
-5. `DEFAULT_CONFIG` 及迁移逻辑使用浅拷贝，嵌套字典存在跨文件共享可变状态的风险。
-6. 所有私聊事件的 `group_id` 可能为空，从而共用 `.json`；需要在真实适配器中确认并改为稳定会话键。
-7. `/mc` 已有轻量单元测试，但 JSON、图片、网络边界和 AstrBot 加载仍缺少自动化验证。
-8. 依赖没有版本范围，`aiofiles` 也没有直接声明。
-9. README 声称 MIT，但仓库 `LICENSE` 实际是 AGPL-3.0，发布前必须统一。
-10. 字体文件未压缩时约 21 MiB；当前基线的 Git ZIP 实测约 13 MiB，虽未超过官方插件市场 16 MB 限制，但发布余量很小。
-11. README 与 `metadata.yaml` 中的仓库链接拼写不一致，需要确认真实远端后统一。
+复合主键为 `(scope_id, server_id)`，保存名称、地址、创建时间、最后成功/失败时间和连续失败次数。名称在 scope 内唯一。
 
-优先级与下一步记录在 `.agents/open-items.md`。
+### `trend_points`
 
-## 当前最小验证
+复合主键为 `(scope_id, server_id, bucket_start)`，保存：
 
-任何 Python 修改至少运行：
+- `bucket_minutes`：`10`、`30` 或 `60`。
+- `max_online`：桶内最高在线人数。
+- `sample_count`：合并到该桶的采样数量。
+
+外键 `(scope_id, server_id)` 指向 `servers` 并启用 `ON DELETE CASCADE`。查询按 scope、服务器、桶起始时间排列；对外返回桶中点时间。
+
+## 旧 JSON 迁移
+
+迁移只在正式数据库不存在时触发：
+
+1. 扫描数据目录中的主 `*.json`，忽略 `.tmp` 和 `.invalid-*`、`.empty-*`、`.corrupt-*` 备份。
+2. 在工作线程中解析全部文件；任一主文件无法解析或格式无法识别时立即失败。
+3. 创建 `mcgetter.sqlite3.importing`，关闭 WAL，在单个事务内导入全部 scope。
+4. 保持 `next_id`、`last_cleanup`、服务器状态和趋势历史。
+5. 趋势点按迁移时年龄直接落到 10、30 或 60 分钟桶，同桶冲突取最高值。
+6. 关闭临时库后用 `os.replace()` 原子替换为正式数据库。
+
+迁移成功后不移动、不删除、不更新旧 JSON。正式数据库一旦存在，后续启动直接打开数据库，不重复导入。
+
+空 scope 的历史文件名为 `.json`；迁移器对此有专门回归测试，映射回空字符串 scope。
+
+## 采样与压缩
+
+### 分钟采样
+
+- 启动后立即执行，之后睡眠到下一整分钟。
+- 每轮从 `servers` 读取全部目标，建立 `host -> targets` 映射。
+- 同地址跨 scope 只调用一次 `get_server_status()`。
+- 查询共享容量为 8 的信号量，单次由 `asyncio.wait_for()` 限制为 10 秒。
+- `_sampling_lock` 已占用时跳过新一轮，禁止重叠。
+- 一轮结果在单个事务内批量更新状态；成功时同时 UPSERT 当前 10 分钟桶，失败不写趋势点。
+
+手动 `/mc` 成功查询走相同的 `record_poll_results()` 事务。
+
+### 小时压缩
+
+采样循环按 Unix 小时标识调用幂等 `compact()`：
+
+- 小于 24 小时：保留 10 分钟桶。
+- 24 小时至 7 天：将完整旧桶聚合为 30 分钟桶。
+- 7 天以上：聚合为 60 分钟桶并永久保留。
+
+聚合取 `MAX(max_online)`，采样数量取 `SUM(sample_count)`；源桶删除和目标桶写入在同一事务中完成。
+
+## 趋势查询与渲染
+
+1. 参数解析得到固定秒数，命令只调用一次 `time.time()` 确定窗口首尾。
+2. 从数据库读取范围附近的桶，并按桶中点过滤到请求窗口。
+3. 图表生成 21 个包含首尾的等距目标时间，相邻间隔为总时长的 5%。
+4. 每个目标选择最近源点；距离大于一个目标间隔时设置为空。
+5. 连续有效点按单调三次 Hermite 插值连接；空点将曲线分段。
+6. Y 轴从 0 开始并使用友好整数刻度。
+7. X 轴使用 `Asia/Shanghai`，短范围显示月日与时分，长范围显示月日。
+8. 标签按实际字体宽度贪心选择，首尾强制保留且保持间距。
+9. Pillow 在 2 倍画布上绘制后使用 LANCZOS 下采样；渲染通过 `asyncio.to_thread()` 移出事件循环。
+
+## 依赖
+
+- `aiosqlite >= 0.21.0`：异步 SQLite。
+- `mcstatus`：Minecraft Java 状态查询。
+- `aiohttp`：CSU 定制玩家列表请求。
+- `Pillow >= 9.1.0`：趋势图渲染与 LANCZOS 下采样。
+
+## 验证
 
 ```bash
-python3 -m compileall -q main.py script
+python3 -m compileall -q main.py script tests
 python3 -m unittest discover -s tests -v
 ```
 
-图片相关改动还应实际调用渲染函数，将 Base64 解码为 PNG 并用 Pillow 重新打开。AstrBot 命令、权限、持久目录和热重载行为只能在 AstrBot 运行环境中完整验证；若没有该环境，交付时必须明确说明未做集成验证。
+当前测试覆盖：
+
+- 建库、CRUD、级联删除、并发 UPSERT、取消回滚。
+- 10/30/60 分钟最大值压缩、长期保留和幂等性。
+- 三类旧 JSON、多 scope、ID 保持、只读与损坏迁移失败。
+- `/mc` 输出、手动趋势记录和十天清理调用边界。
+- 启动/卸载、立即采样、分钟对齐、地址去重、并发、超时和防重叠。
+- `/mcdata` 默认值、单位、大小写、ID 歧义、非法输入和 365 天边界。
+- 21 点最近邻、缺口、防过冲、北京时间、标签间距和 PNG 解码。
+
+## 剩余风险
+
+1. 仓库没有内置 AstrBot 实例，真实插件加载、权限、消息链和热重载尚未自动化冒烟。
+2. 私聊事件若没有稳定 group ID，会落到共享 scope；需要结合实际适配器设计稳定会话键及迁移。
+3. `@register(...)` 在 AstrBot 4.26.7 可用但已废弃，后续应完全依赖 `metadata.yaml`。
+4. `script/json_operate.py` 和 `script/get_img.py` 是未被入口引用的遗留模块，后续可在确认没有外部依赖后删除。
+5. 打包仍包含约 21 MiB 的中文字体，官方市场发布体积余量有限。

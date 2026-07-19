@@ -2,22 +2,26 @@
 
 ## 下一步
 
-- [ ] 补齐 JSON 测试基线：覆盖默认值隔离、旧格式迁移、并发读改写、趋势保留和损坏恢复。
+- [ ] 在真实 AstrBot `4.26.7` 环境执行插件加载、旧数据迁移、命令回复、图片消息和热重载冒烟测试。
 
 ## 已完成
 
-- [x] 为 `/mc` 建立轻量命令测试，覆盖全服文字摘要、ID/名称单服查询、玩家名单、离线状态和趋势记录。
+- [x] `/mc` 全服文字摘要与按名称或 ID 的单服玩家名单。
+- [x] SQLite 建库、CRUD、级联删除、状态事务和并发 UPSERT。
+- [x] JSON `2.3`、旧顶层格式和旧单服 `trend` 的只读原子迁移。
+- [x] 一分钟采样、同地址去重、并发 8、超时 10 秒和防重叠生命周期。
+- [x] 10/30/60 分钟最大值分层压缩及永久小时数据保留。
+- [x] `/mcdata` 默认 `24h`、`h/d` 单位、ID 歧义和 `365d` 上限。
+- [x] 21 点最近邻、缺口断线、防过冲曲线、北京时间和标签防重叠。
+- [x] README 与 `LICENSE` 许可证说明统一为 AGPL-3.0。
+- [x] README 与 `metadata.yaml` 使用同一仓库地址。
+- [x] 消息组件切换到 `astrbot.api.message_components` 公共入口。
 
 ## 待排期
 
-- [ ] 为后台采样任务补充 `initialize()` / `terminate()` 生命周期，验证热重载后只有一个任务。
-- [ ] 移除已废弃的 `@register(...)`，改用 `metadata.yaml` 作为元数据来源，并切换消息组件到 `astrbot.api.message_components`。
-- [ ] 修复 `DEFAULT_CONFIG` 浅拷贝和读改写锁粒度，防止跨群共享状态及并发覆盖。
-- [ ] 设计群聊与私聊都稳定隔离的数据键，迁移现有 `{group_id}.json` 而不丢数据。
-- [ ] 为网络查询添加明确超时、并发上限和可测试的服务边界。
-- [ ] 补齐 `aiofiles` 直接依赖并决定第三方依赖版本范围。
-- [ ] 统一 README 与 `LICENSE` 的许可证声明；当前 README 写 MIT，实际许可证文件为 AGPL-3.0。
-- [ ] 确认真实 GitHub 仓库地址并统一 README 与 `metadata.yaml` 中的拼写。
-- [ ] 优化或裁剪 21 MiB 字体；当前基线 Git ZIP 约 13 MiB，需为官方市场 16 MB 限制保留发布余量。
-- [ ] 确定最低 Python 与 AstrBot 版本，在 `metadata.yaml` 增加 `astrbot_version`。
-- [ ] 建立 AstrBot 测试实例的加载、命令、图片、数据迁移和热重载冒烟流程。
+- [ ] 移除已废弃的 `@register(...)`，完全使用 `metadata.yaml` 元数据。
+- [ ] 为群聊与私聊设计稳定、隔离的 scope 键，并迁移现有空 scope 数据。
+- [ ] 确认没有外部依赖后删除未引用的 `script/json_operate.py` 和 `script/get_img.py`。
+- [ ] 精简 `get_server_status()` 返回字段，避免分钟采样处理不再使用的状态图片数据。
+- [ ] 优化或裁剪约 21 MiB 的字体，为官方市场 16 MB 打包限制保留余量。
+- [ ] 确定最低 Python 与 AstrBot 版本，并在 `metadata.yaml` 增加 `astrbot_version`。

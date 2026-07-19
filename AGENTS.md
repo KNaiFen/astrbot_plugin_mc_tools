@@ -15,10 +15,11 @@
 
 ## 项目约束
 
-- 这是 AstrBot 的 Minecraft Java 服务器状态查询插件，当前插件版本为 `v1.5.0`，JSON 数据版本为 `2.3`。
+- 这是 AstrBot 的 Minecraft Java 服务器状态查询插件，当前插件版本为 `v2.0.0`，SQLite schema 版本为 `1`。
 - `main.py` 中的命令名称、参数语义和权限是用户可见契约；未获明确授权时保持兼容。
-- 持久数据当前位于 `StarTools.get_data_dir("astrbot_mcgetter")`。这个名称与 `metadata.yaml` 的插件名不同，修改时必须提供数据迁移，禁止直接改名导致旧数据不可见。
-- JSON 格式变更必须提供向后迁移和回归测试，不得静默丢弃 `servers`、`trends`、状态时间或递增 ID。
+- 持久数据位于 `StarTools.get_data_dir("astrbot_mcgetter") / "mcgetter.sqlite3"`。这个目录名与 `metadata.yaml` 的插件名不同，修改时必须提供数据迁移，禁止直接改名导致旧数据不可见。
+- 旧 JSON `2.3` 及更早格式只作为首次 SQLite 迁移来源；数据库存在后不得再写旧 JSON，迁移必须保持原子性、幂等性和旧文件只读。
+- 趋势数据使用 10/30/60 分钟最大值分层；修改压缩边界、桶主键或时间语义时必须提供迁移与回归测试。
 - 优先从 `astrbot.api.*` 导入公共接口，避免新增对 `astrbot.core.*` 内部模块的依赖。
 - 网络和文件操作保持异步；不要在事件循环中加入阻塞请求或长时间 CPU 工作。
 - 创建后台任务时必须保存句柄，并在 `terminate()` 中取消和等待任务结束，保证插件重载不会残留任务。
@@ -34,7 +35,7 @@
 
 ## 验证要求
 
-- Python 改动至少执行：`python3 -m compileall -q main.py script`。
+- Python 改动至少执行：`python3 -m compileall -q main.py script tests`。
 - 存储逻辑改动需要覆盖临时目录中的读写、迁移、损坏恢复和并发场景。
 - 图片逻辑改动需要实际生成 PNG，并校验可解码、尺寸合理及关键文字不越界。
 - 命令或 AstrBot 接口改动应优先增加单元测试；能访问 AstrBot 运行环境时，再做插件加载、命令回复与热重载验证。

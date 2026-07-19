@@ -60,7 +60,7 @@ HELP_INFO = """
     "astrbot_mcgetter_enhanced",
     "薄暝",
     "查询 MC 服务器信息、玩家列表和在线人数趋势",
-    "1.5.0",
+    "2.0.0",
 )
 class MyPlugin(Star):
     """Minecraft 服务器状态和趋势查询插件。"""

@@ -1,4 +1,4 @@
 mcstatus
 aiohttp
-pillow
+pillow>=9.1.0
 aiosqlite>=0.21.0

@@ -3,44 +3,57 @@
 ## 目标
 
 - 长期维护并逐步重构 AstrBot Minecraft 服务器查询插件。
-- 后续允许较大改动，但每个可验证增量都必须保留中文 Git 提交记录。
-- 把项目事实、上游接口依据和未完成工作保存在仓库内，而不是依赖聊天上下文。
+- 每个可独立验证的增量都保留中文 Git 提交记录。
+- 项目事实、上游接口依据和未完成工作保存在仓库内，不依赖聊天上下文。
 
 ## 当前状态
 
-- 初始化日期：2026-07-19。
-- Git 仓库已初始化，默认分支为 `main`。
-- 接手时插件版本为 `v1.5.0`，JSON 数据版本为 `2.3`。
-- 原始业务代码已作为独立基线提交保存；初始化阶段未修改运行逻辑。
-- 根目录规则、持久记忆和本地开发文档已经建立。
-- 已建立 `/mc` 命令的标准库单元测试；JSON、渲染和 AstrBot 集成测试仍待补充。
-- AstrBot 本地接口资料固定到 `4.26.7`、提交 `fed29848ca0b3912ab6a8200a10cd0f2cb080f85`。
-- 当前环境没有配置 Git 用户身份；初始化提交使用单次命令身份 `Codex <codex@localhost>`，未修改用户或全局 Git 配置。
+- 当前插件版本：`v2.0.0`。
+- SQLite schema：`1`。
+- 数据目录：`data/plugin_data/astrbot_mcgetter/`。
+- 正式数据库：`mcgetter.sqlite3`。
+- AstrBot 接口资料固定到 `4.26.7`、提交 `fed29848ca0b3912ab6a8200a10cd0f2cb080f85`。
+- 当前环境没有配置 Git 用户身份；自动化提交使用单次身份 `Codex <codex@localhost>`，不修改用户或全局配置。
 
 ## 架构摘要
 
-- `main.py`：9 个命令、文字状态与柱状图回复、群组数据路径、每小时后台采样。
-- `script/get_server_info.py`：`mcstatus` 查询与 CSU 特例 HTTP 玩家列表。
-- `script/get_img.py`：服务器状态图渲染。
-- `script/bar_chart.py`：最近 1 至 168 小时柱状图渲染。
-- `script/json_operate.py`：JSON v2.3 的初始化、迁移、CRUD、趋势、损坏恢复和自动清理。
-- `resource/`：默认图标和约 21 MiB 的微软雅黑字体。
+- `main.py`：9 个命令、SQLite 生命周期、实时查询、分钟采样和小时压缩调度。
+- `script/database.py`：四表 schema、CRUD、趋势事务、分层压缩和旧 JSON 原子迁移。
+- `script/mcdata_args.py`：`/mcdata` 参数兼容、单位与 365 天边界。
+- `script/trend_chart.py`：固定 21 点、最近邻缺口、北京时间标签和防过冲曲线。
+- `script/get_server_info.py`：`mcstatus` 与 CSU 玩家列表特例。
+- `script/json_operate.py`、`script/get_img.py`：不再被当前入口引用的 `v1.x` 遗留模块。
 
 ## 数据契约
 
-- 当前数据目录：`data/plugin_data/astrbot_mcgetter/`。
-- 每个群组使用 `{group_id}.json`；私聊的 `group_id` 为空，需要后续确认隔离策略。
-- 服务器 ID 单调递增且不复用。
-- 趋势按小时存储，每服最多 168 点。
-- 数据目录名、JSON 键、命令名称和参数语义在迁移方案完成前都视为兼容性契约。
+- `StarTools.get_data_dir("astrbot_mcgetter")` 是历史目录契约，不得直接改名。
+- 当前持久化只使用 SQLite；数据库存在后不得更新旧 JSON。
+- 首次迁移支持 JSON `2.3`、旧顶层服务器和旧单服 `trend`，旧文件原地只读保留。
+- 服务器 ID 在 scope 内单调递增且不复用。
+- 趋势当前 24 小时为 10 分钟、24 小时至 7 天为 30 分钟、7 天以上为永久 60 分钟最大值桶。
+- 所有存储时间为 Unix 秒，显示为 `Asia/Shanghai`。
+- 删除服务器必须级联删除趋势数据。
+
+## 命令契约
+
+- `/mc` 无参数返回一条多行文字摘要；指定名称或 ID 时才显示玩家名称。
+- `/mcdata` 默认 `24h`，无单位或 `h` 表示小时，`d` 表示天，最大 `365d`。
+- `/mcdata` 单个纯数字匹配 ID 时优先视为服务器，否则视为全服小时数。
+- 历史图不依赖服务器当前可达性，全服模式只渲染有数据的服务器。
+
+## 后台契约
+
+- `initialize()` 打开或迁移数据库，并启动保存句柄的后台任务。
+- 启动后立即采样，随后按整分钟对齐；同地址跨 scope 去重，并发上限 8，超时 10 秒。
+- 采样轮次由锁防重叠；失败不写 0。
+- `terminate()` 先取消并等待任务，再关闭数据库连接。
 
 ## 约束
 
 - 所有用户沟通使用中文。
-- 默认由主 Agent 直接执行；只有用户在当前任务明确要求时才使用协作代理。
+- 默认由主 Agent 直接执行；只有用户当前明确要求时才使用协作代理。
 - 优先使用 `astrbot.api.*` 公共入口。
-- 后台任务必须有明确生命周期。
-- 变更 JSON 必须提供迁移与测试。
+- 网络和持久化保持异步；Pillow 渲染移到工作线程。
 - 每个完成任务都要验证并用中文描述提交。
 - 不覆盖或回退非当前任务改动。
 
@@ -54,7 +67,7 @@
 
 ## 当前验证能力
 
-- 可运行 Python 语法编译：`python3 -m compileall -q main.py script`。
-- 可运行命令单元测试：`python3 -m unittest discover -s tests -v`。
-- 当前没有随仓库提供 AstrBot 运行实例。
-- AstrBot 加载、权限、平台消息和热重载需要外部 AstrBot 测试环境。
+- 编译：`python3 -m compileall -q main.py script tests`
+- 单元测试：`python3 -m unittest discover -s tests -v`
+- 覆盖数据库、迁移、命令、采样生命周期、参数和 PNG 渲染。
+- 真实 AstrBot 加载、权限、平台消息和热重载仍需外部测试环境。
