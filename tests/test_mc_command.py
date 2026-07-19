@@ -118,6 +118,7 @@ def _load_main_module():
         f"{PACKAGE_NAME}.script",
         f"{PACKAGE_NAME}.script.get_server_info",
         f"{PACKAGE_NAME}.script.mcdata_args",
+        f"{PACKAGE_NAME}.script.server_match",
         f"{PACKAGE_NAME}.script.trend_chart",
         f"{PACKAGE_NAME}.script.database",
         module_name,
@@ -322,6 +323,57 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
         )
         self.plugin.database.cleanup_stale_servers.assert_not_awaited()
 
+    async def test_unique_name_fragment_queries_matching_server(self):
+        selected = {
+            "id": 14,
+            "name": "十四号服",
+            "host": "fourteen.example.com",
+        }
+        self.plugin.database.get_all_servers.return_value = {
+            "2": {"id": 2, "name": "二号服", "host": "two.example.com"},
+            "14": selected,
+        }
+        self.plugin._query_and_record_server = AsyncMock(
+            return_value={"plays_online": 2, "players_list": ["Alice"]}
+        )
+
+        results = await collect_results(self.plugin.mcgetter(self.event, "十四"))
+
+        self.assertEqual(results, ["[14]十四号服: 2 人在线\n在线玩家：Alice"])
+        self.plugin._query_and_record_server.assert_awaited_once_with(
+            host="fourteen.example.com",
+            server_id="14",
+            scope_id=TEST_SCOPE_ID,
+            include_players=True,
+        )
+
+    async def test_ambiguous_name_fragment_lists_candidates_without_query(self):
+        self.plugin.database.get_all_servers.return_value = {
+            "14": {
+                "id": 14,
+                "name": "十四号服",
+                "host": "fourteen.example.com",
+            },
+            "15": {
+                "id": 15,
+                "name": "十四号备服",
+                "host": "fifteen.example.com",
+            },
+        }
+        self.plugin._query_and_record_server = AsyncMock()
+
+        results = await collect_results(self.plugin.mcgetter(self.event, "十四"))
+
+        self.assertEqual(
+            results,
+            [
+                "名称“十四”匹配到多个服务器，请使用完整名称或 ID：\n"
+                "[14]十四号服\n[15]十四号备服"
+            ],
+        )
+        self.plugin._query_and_record_server.assert_not_awaited()
+        self.plugin.database.cleanup_stale_servers.assert_not_awaited()
+
     async def test_all_server_queries_run_concurrently_but_keep_id_order(self):
         servers = {
             "2": {"id": 2, "name": "二号服", "host": "two.example.com"},
@@ -376,6 +428,24 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(results, ["没有找到服务器 9"])
         self.plugin._query_and_record_server.assert_not_awaited()
+
+    async def test_mcget_keeps_exact_identifier_matching(self):
+        self.plugin.database.get_all_servers.return_value = {
+            "14": {
+                "id": 14,
+                "name": "十四号服",
+                "host": "fourteen.example.com",
+            }
+        }
+
+        results = await collect_results(self.plugin.mcget(self.event, "十四"))
+
+        self.assertEqual(results, ["没有找到服务器 十四"])
+        self.plugin.database.get_server.assert_awaited_once_with(
+            TEST_SCOPE_ID,
+            "十四",
+        )
+        self.plugin.database.get_all_servers.assert_not_awaited()
 
     async def test_all_server_output_is_capped_with_clear_summary(self):
         servers = {
@@ -558,7 +628,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
             results = await collect_results(self.plugin.mcdata(self.event, "14"))
 
         self.assertEqual(results, [["chart"]])
-        self.plugin.database.get_server.assert_awaited_once_with(TEST_SCOPE_ID, "14")
+        self.plugin.database.get_server.assert_not_awaited()
         self.plugin.database.get_trend_points.assert_awaited_once_with(
             TEST_SCOPE_ID,
             14,
@@ -566,6 +636,72 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
             100_000,
             interval_seconds=120,
         )
+
+    async def test_unique_name_fragment_renders_matching_server_history(self):
+        server = {
+            "id": 14,
+            "name": "十四号服",
+            "host": "fourteen.example.com",
+        }
+        self.plugin.database.get_all_servers.return_value = {
+            "2": self.servers["2"],
+            "14": server,
+        }
+        self.plugin.database.get_trend_points.return_value = [
+            types.SimpleNamespace(timestamp=99_000, count=5, resolution_minutes=10)
+        ]
+
+        with (
+            patch.object(MAIN.time, "time", return_value=100_000),
+            patch.object(
+                MAIN,
+                "generate_trend_chart_image",
+                return_value="chart",
+            ) as render,
+        ):
+            results = await collect_results(
+                self.plugin.mcdata(self.event, "十四", "7d")
+            )
+
+        self.assertEqual(results, [["chart"]])
+        self.plugin.database.get_trend_points.assert_awaited_once_with(
+            TEST_SCOPE_ID,
+            14,
+            -504_800,
+            100_000,
+            interval_seconds=120,
+        )
+        self.assertEqual(render.call_args.args[:2], ([(99_000, 5, 10)], "十四号服"))
+
+    async def test_ambiguous_name_fragment_does_not_read_or_render_history(self):
+        self.plugin.database.get_all_servers.return_value = {
+            "14": {
+                "id": 14,
+                "name": "十四号服",
+                "host": "fourteen.example.com",
+            },
+            "15": {
+                "id": 15,
+                "name": "十四号备服",
+                "host": "fifteen.example.com",
+            },
+        }
+
+        with patch.object(MAIN, "generate_trend_chart_image") as render:
+            results = await collect_results(
+                self.plugin.mcdata(self.event, "十四", "7d")
+            )
+
+        self.assertEqual(
+            results,
+            [
+                "名称“十四”匹配到多个服务器，请使用完整名称或 ID：\n"
+                "[14]十四号服\n[15]十四号备服"
+            ],
+        )
+        self.plugin.database.get_trend_points.assert_not_awaited()
+        self.plugin.database.get_trend_gaps.assert_not_awaited()
+        render.assert_not_called()
 
     async def test_failure_intervals_are_passed_to_renderer(self):
         server = self.servers["9"]

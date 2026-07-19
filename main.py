@@ -13,6 +13,10 @@ from .script.database import MAX_SERVERS_PER_SCOPE, McDatabase
 from .script.get_server_info import get_server_status
 from .script.mcdata_args import RangeParseError, parse_mcdata_arguments
 from .script.server_address import ServerAddressError, parse_server_address
+from .script.server_match import (
+    find_server_matches,
+    format_ambiguous_server_match,
+)
 from .script.trend_chart import calculate_query_interval, generate_trend_chart_image
 
 
@@ -30,9 +34,10 @@ HELP_INFO = """
 /mchelp
 --查看帮助
 
-/mc [服务器名称/ID]
+/mc [服务器名称片段/ID]
 --不指定服务器时，每行显示一个服务器的当前在线人数
 --指定服务器时，额外显示当前在线玩家名称
+--名称片段必须只匹配一台服务器，否则请改用完整名称或 ID
 
 /mcadd 服务器名称 服务器地址 [force]
 --添加要查询的服务器
@@ -53,9 +58,10 @@ HELP_INFO = """
 /mccleanup
 --手动清理 10 天未查询成功的服务器
 
-/mcdata [服务器名称/ID] [时间范围=24h]
+/mcdata [服务器名称片段/ID] [时间范围=24h]
 --时间范围支持小时 h、天 d；不写单位时默认为小时，最长 365 天
 --仅传时间范围时输出当前群所有有数据服务器的趋势图
+--名称片段必须只匹配一台服务器，否则请改用完整名称或 ID
 """
 
 
@@ -365,10 +371,16 @@ class MyPlugin(Star):
 
             single_server = identifier is not None
             if single_server:
-                selected = await self.database.get_server(scope_id, str(identifier))
-                if selected is None:
+                matches = find_server_matches(servers, str(identifier))
+                if not matches:
                     yield event.plain_result(f"没有找到服务器 {identifier}")
                     return
+                if len(matches) > 1:
+                    yield event.plain_result(
+                        format_ambiguous_server_match(str(identifier), matches)
+                    )
+                    return
+                selected = matches[0]
                 server_items = [(str(selected["id"]), selected)]
             else:
                 server_items = list(servers.items())
@@ -675,16 +687,21 @@ class MyPlugin(Star):
 
             selected_servers: list[dict[str, Any]]
             if request.identifier:
-                server = await self.database.get_server(
-                    scope_id,
-                    request.identifier,
-                )
-                if server is None:
+                matches = find_server_matches(servers, request.identifier)
+                if not matches:
                     yield event.plain_result(
                         f"没有找到服务器 {request.identifier}"
                     )
                     return
-                selected_servers = [server]
+                if len(matches) > 1:
+                    yield event.plain_result(
+                        format_ambiguous_server_match(
+                            request.identifier,
+                            matches,
+                        )
+                    )
+                    return
+                selected_servers = [matches[0]]
             else:
                 selected_servers = list(servers.values())
 
