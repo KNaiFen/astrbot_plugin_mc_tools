@@ -178,26 +178,6 @@ def aggregate_history_max(
     ]
 
 
-def calculate_gap_threshold(
-    points: Sequence[TrendSeriesPoint],
-    *,
-    interval_seconds: int,
-) -> float:
-    """估算 Grafana span-null threshold，兼容旧的稀疏观测频率。"""
-    deltas = sorted(
-        following.timestamp - previous.timestamp
-        for previous, following in zip(points, points[1:])
-        if following.timestamp > previous.timestamp
-    )
-    if not deltas:
-        return float("inf")
-    observed_p75 = deltas[int((len(deltas) - 1) * 0.75)]
-    return max(
-        int(interval_seconds) * 3,
-        observed_p75 * 1.5,
-    )
-
-
 def normalize_gap_ranges(
     gap_ranges: Sequence[tuple[int, int | None]],
     *,
@@ -250,15 +230,10 @@ def filter_points_in_gaps(
 def split_series_on_gaps(
     points: Sequence[TrendSeriesPoint],
     *,
-    interval_seconds: int,
     explicit_gaps: Sequence[tuple[int, int]] = (),
 ) -> list[list[TrendSeriesPoint]]:
     if not points:
         return []
-    threshold = calculate_gap_threshold(
-        points,
-        interval_seconds=interval_seconds,
-    )
     runs: list[list[TrendSeriesPoint]] = [[points[0]]]
     gap_index = 0
     for previous, point in zip(points, points[1:]):
@@ -272,14 +247,13 @@ def split_series_on_gaps(
             and explicit_gaps[gap_index][0] < point.timestamp
             and explicit_gaps[gap_index][1] > previous.timestamp
         )
-        source_threshold = (
-            max(previous.resolution_minutes, point.resolution_minutes)
-            * 60
-            * 6
+        previous_coverage_end = (
+            previous.timestamp + previous.resolution_minutes * 30
         )
-        if crosses_explicit_gap or (
-            point.timestamp - previous.timestamp > max(threshold, source_threshold)
-        ):
+        point_coverage_start = (
+            point.timestamp - point.resolution_minutes * 30
+        )
+        if crosses_explicit_gap or point_coverage_start > previous_coverage_end:
             runs.append([])
         runs[-1].append(point)
     return runs
@@ -574,7 +548,6 @@ def generate_trend_chart_image(
 
     runs = split_series_on_gaps(
         series,
-        interval_seconds=display_interval,
         explicit_gaps=explicit_gaps,
     )
     for run in runs:

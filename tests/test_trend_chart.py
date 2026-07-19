@@ -101,7 +101,7 @@ class TrendChartTests(unittest.TestCase):
             8000,
             interval_seconds=60,
         )
-        runs = split_series_on_gaps(series, interval_seconds=60)
+        runs = split_series_on_gaps(series)
 
         self.assertEqual([len(run) for run in runs], [11, 11])
 
@@ -123,20 +123,18 @@ class TrendChartTests(unittest.TestCase):
 
         inferred_runs = split_series_on_gaps(
             visible,
-            interval_seconds=15 * 60,
         )
         explicit_runs = split_series_on_gaps(
             visible,
-            interval_seconds=15 * 60,
             explicit_gaps=gaps,
         )
 
         self.assertEqual(gaps, [(3600, 5340)])
         self.assertNotIn(4500, {point.timestamp for point in visible})
-        self.assertEqual(len(inferred_runs), 1)
+        self.assertEqual(len(inferred_runs), 2)
         self.assertEqual(len(explicit_runs), 2)
 
-    def test_legacy_hourly_observations_remain_connected(self):
+    def test_legacy_hourly_observations_are_isolated(self):
         legacy_hourly = [
             (300 + index * 3600, index % 10, 10)
             for index in range(24)
@@ -147,11 +145,42 @@ class TrendChartTests(unittest.TestCase):
             24 * 3600,
             interval_seconds=2 * 60,
         )
-        runs = split_series_on_gaps(series, interval_seconds=2 * 60)
+        runs = split_series_on_gaps(series)
 
         self.assertEqual(len(series), 24)
-        self.assertEqual(len(runs), 1)
-        self.assertEqual(len(runs[0]), 24)
+        self.assertEqual(len(runs), 24)
+        self.assertTrue(all(len(run) == 1 for run in runs))
+
+    def test_contiguous_bucket_coverage_stays_connected(self):
+        for resolution_minutes in (1, 10, 30, 60):
+            resolution_seconds = resolution_minutes * 60
+            series = [
+                TrendSeriesPoint(
+                    timestamp=resolution_seconds // 2 + index * resolution_seconds,
+                    count=index,
+                    resolution_minutes=resolution_minutes,
+                )
+                for index in range(4)
+            ]
+
+            with self.subTest(resolution_minutes=resolution_minutes):
+                self.assertEqual(split_series_on_gaps(series), [series])
+
+    def test_missing_complete_bucket_breaks_curve(self):
+        series = [
+            TrendSeriesPoint(timestamp=300, count=2, resolution_minutes=10),
+            TrendSeriesPoint(timestamp=1500, count=3, resolution_minutes=10),
+        ]
+
+        self.assertEqual(split_series_on_gaps(series), [[series[0]], [series[1]]])
+
+    def test_touching_mixed_resolution_buckets_stay_connected(self):
+        series = [
+            TrendSeriesPoint(timestamp=300, count=2, resolution_minutes=10),
+            TrendSeriesPoint(timestamp=1500, count=3, resolution_minutes=30),
+        ]
+
+        self.assertEqual(split_series_on_gaps(series), [series])
 
     def test_point_markers_follow_pixel_density(self):
         self.assertTrue(should_show_points(40, 890))
