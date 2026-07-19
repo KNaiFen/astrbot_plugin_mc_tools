@@ -13,13 +13,13 @@
 - 接手时插件版本为 `v1.5.0`，JSON 数据版本为 `2.3`。
 - 原始业务代码已作为独立基线提交保存；初始化阶段未修改运行逻辑。
 - 根目录规则、持久记忆和本地开发文档已经建立。
-- 项目约 2142 行 Python/README/YAML 业务文本，没有测试目录和工程配置。
+- 已建立 `/mc` 命令的标准库单元测试；JSON、渲染和 AstrBot 集成测试仍待补充。
 - AstrBot 本地接口资料固定到 `4.26.7`、提交 `fed29848ca0b3912ab6a8200a10cd0f2cb080f85`。
 - 当前环境没有配置 Git 用户身份；初始化提交使用单次命令身份 `Codex <codex@localhost>`，未修改用户或全局 Git 配置。
 
 ## 架构摘要
 
-- `main.py`：9 个命令、消息图片回复、群组数据路径、每小时后台采样。
+- `main.py`：9 个命令、文字状态与柱状图回复、群组数据路径、每小时后台采样。
 - `script/get_server_info.py`：`mcstatus` 查询与 CSU 特例 HTTP 玩家列表。
 - `script/get_img.py`：服务器状态图渲染。
 - `script/bar_chart.py`：最近 1 至 168 小时柱状图渲染。
@@ -55,5 +55,6 @@
 ## 当前验证能力
 
 - 可运行 Python 语法编译：`python3 -m compileall -q main.py script`。
-- 当前没有自动化测试，也没有随仓库提供 AstrBot 运行实例。
+- 可运行命令单元测试：`python3 -m unittest discover -s tests -v`。
+- 当前没有随仓库提供 AstrBot 运行实例。
 - AstrBot 加载、权限、平台消息和热重载需要外部 AstrBot 测试环境。

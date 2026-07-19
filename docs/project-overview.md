@@ -25,13 +25,14 @@
 | `resource/msyh.ttf` | 中文字体，约 21 MiB |
 | `metadata.yaml` | AstrBot 插件唯一名、描述、版本、作者和仓库地址 |
 | `requirements.txt` | 插件第三方依赖声明 |
+| `tests/test_mc_command.py` | 使用标准库接口桩验证 `/mc` 的文字输出、单服选择和状态记录 |
 
 ## 命令契约
 
 | 命令 | 参数 | 当前权限 | 行为 |
 | --- | --- | --- | --- |
 | `/mchelp` | 无 | 所有人 | 返回文本帮助 |
-| `/mc` | 无 | 所有人 | 依次查询本会话保存的所有服务器，返回状态图，并执行十天失联清理 |
+| `/mc` | 可选名称或 ID | 所有人 | 无参数时一服一行返回名称与在线人数；指定单服时额外返回玩家名单 |
 | `/mcadd` | 名称、地址、可选 `force` | 管理员 | 校验地址和连通性后添加服务器 |
 | `/mcget` | 名称或 ID | 管理员 | 返回服务器地址 |
 | `/mcdel` | 名称或 ID | 管理员 | 删除服务器 |
@@ -50,8 +51,9 @@
 2. `StarTools.get_data_dir("astrbot_mcgetter")` 返回插件数据目录。
 3. `read_json()` 创建或读取 `{group_id}.json`，必要时迁移旧格式或恢复损坏文件。
 4. `get_server_status()` 通过 `mcstatus.JavaServer.async_lookup()` 和 `async_status()` 查询状态。
-5. `generate_server_info_image()` 使用 Pillow 生成 PNG，`Comp.Image.fromBase64()` 包装为消息组件。
+5. `/mc` 把全服结果合并为一条多行文字；指定单服时追加玩家名单。
 6. 成功或失败状态写回 JSON；成功时也追加当前小时人数。
+7. 只有无参数全服查询会执行自动清理；`/mcdata` 仍使用 Pillow 输出柱状图图片。
 
 ### 后台采样
 
@@ -124,7 +126,7 @@ data/plugin_data/astrbot_mcgetter/{group_id}.json
 4. JSON 锁只覆盖单次写入，没有覆盖完整的“读、修改、写”事务；并发更新可能相互覆盖。
 5. `DEFAULT_CONFIG` 及迁移逻辑使用浅拷贝，嵌套字典存在跨文件共享可变状态的风险。
 6. 所有私聊事件的 `group_id` 可能为空，从而共用 `.json`；需要在真实适配器中确认并改为稳定会话键。
-7. 没有自动化测试、类型检查配置或 AstrBot 加载冒烟测试。
+7. `/mc` 已有轻量单元测试，但 JSON、图片、网络边界和 AstrBot 加载仍缺少自动化验证。
 8. 依赖没有版本范围，`aiofiles` 也没有直接声明。
 9. README 声称 MIT，但仓库 `LICENSE` 实际是 AGPL-3.0，发布前必须统一。
 10. 字体文件未压缩时约 21 MiB；当前基线的 Git ZIP 实测约 13 MiB，虽未超过官方插件市场 16 MB 限制，但发布余量很小。
@@ -134,10 +136,11 @@ data/plugin_data/astrbot_mcgetter/{group_id}.json
 
 ## 当前最小验证
 
-仓库暂时没有测试套件。任何 Python 修改至少运行：
+任何 Python 修改至少运行：
 
 ```bash
 python3 -m compileall -q main.py script
+python3 -m unittest discover -s tests -v
 ```
 
 图片相关改动还应实际调用渲染函数，将 Base64 解码为 PNG 并用 Pillow 重新打开。AstrBot 命令、权限、持久目录和热重载行为只能在 AstrBot 运行环境中完整验证；若没有该环境，交付时必须明确说明未做集成验证。

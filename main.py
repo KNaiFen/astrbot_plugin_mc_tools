@@ -22,8 +22,9 @@ HELP_INFO = """
 mchelp 
 --查看帮助
 
-/mc   
---查询保存的服务器
+/mc [服务器名称/ID]
+--不指定服务器时，每行显示一个服务器的当前在线人数
+--指定服务器时，额外显示当前在线玩家名称
 
 /mcadd 服务器名称 服务器地址 [force]
 --添加要查询的服务器
@@ -80,68 +81,106 @@ class MyPlugin(Star):
         yield event.plain_result(HELP_INFO)
 
     @filter.command("mc")
-    async def mcgetter(self, event: AstrMessageEvent) -> Optional[MessageEventResult]:
+    async def mcgetter(self, event: AstrMessageEvent, identifier: Optional[str] = None) -> Optional[MessageEventResult]:
         """
-        查询所有保存的服务器信息
+        查询全部或指定服务器的当前在线状态
 
         Args:
             event: 消息事件
+            identifier: 服务器名称或ID；不传时查询全部服务器
 
         Returns:
-            包含服务器信息图片的消息结果，如果出错则返回None
+            全服文字摘要，或包含玩家名单的单服文字详情
         """
-        logger.info("开始执行 mc 命令")
+        logger.info(f"开始执行 mc 命令: identifier={identifier!r}")
         try:
             group_id = event.get_group_id()
             logger.info(f"获取到群组ID: {group_id}")
-            
+
             json_path = await self.get_json_path(group_id)
             logger.info(f"JSON文件路径: {json_path}")
-            
-            json_data = await read_json(json_path)
-            logger.info(f"读取到的JSON数据: {json_data}")
-            
+
+            json_path_str = str(json_path)
+            json_data = await read_json(json_path_str)
             if not json_data or not json_data.get("servers"):
                 logger.warning("JSON数据为空或没有服务器")
                 yield event.plain_result("请先使用 /mcadd 添加服务器")
                 return
-            
-            message_chain: List[Comp.Image] = []
-            servers = json_data.get("servers", {})
-            # 按 ID 升序遍历
-            for server_id, server_info in sorted(servers.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 1_000_000_000):
-                try:
-                    logger.info(f"正在处理服务器: {server_info['name']} (ID: {server_id}), 信息: {server_info}")
-                    mcinfo_img = await self.get_img(server_info['name'], server_info['host'], server_id, str(json_path))
-                    if mcinfo_img:
-                        message_chain.append(Comp.Image.fromBase64(mcinfo_img))
-                        logger.info(f"成功添加图片到消息链，服务器名称: {server_info['name']} (ID: {server_id})")
-                    else:
-                        logger.warning(f"获取服务器 {server_info['name']} (ID: {server_id}) 的图片失败")
-                except Exception as e:
-                    logger.error(f"处理服务器 {server_info['name']} (ID: {server_id}) 时出错: {e}")
-                    continue
 
-            # 查询更新完成后再执行自动清理，避免误删刚成功的服务器
-            deleted_servers = await auto_cleanup_servers(json_path)
+            servers = json_data.get("servers", {})
+            single_server = identifier is not None
+            if single_server:
+                identifier = str(identifier)
+                selected = None
+                if identifier in servers:
+                    selected = (identifier, servers[identifier])
+                else:
+                    selected = get_server_by_name(json_data, identifier)
+
+                if selected is None:
+                    yield event.plain_result(f"没有找到服务器 {identifier}")
+                    return
+                server_items = [selected]
+            else:
+                server_items = sorted(
+                    servers.items(),
+                    key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 1_000_000_000,
+                )
+
+            status_lines: List[str] = []
+            selected_status: Optional[Dict[str, Any]] = None
+            for server_id, server_info in server_items:
+                server_name = server_info.get("name", f"ID:{server_id}")
+                host = server_info.get("host")
+                try:
+                    logger.info(f"正在查询服务器: {server_name} (ID: {server_id})")
+                    if host:
+                        status = await self._query_and_record_server(
+                            host=host,
+                            server_id=str(server_id),
+                            json_path=json_path_str,
+                        )
+                    else:
+                        status = None
+                except Exception as e:
+                    logger.error(f"查询服务器 {server_name} (ID: {server_id}) 时出错: {e}")
+                    status = None
+
+                if status:
+                    online_count = int(status.get("plays_online", 0) or 0)
+                    status_lines.append(f"{server_name}：{online_count} 人在线")
+                else:
+                    status_lines.append(f"{server_name}：无法连接")
+
+                if single_server:
+                    selected_status = status
+
+            if single_server:
+                if selected_status:
+                    players = [
+                        str(player).strip()
+                        for player in (selected_status.get("players_list") or [])
+                        if str(player).strip()
+                    ]
+                    if players:
+                        status_lines.append(f"在线玩家：{'、'.join(players)}")
+                    elif int(selected_status.get("plays_online", 0) or 0) == 0:
+                        status_lines.append("在线玩家：无")
+                    else:
+                        status_lines.append("在线玩家：服务器未提供玩家名单")
+
+                yield event.plain_result("\n".join(status_lines))
+                return
+
+            # 全服查询更新完成后再执行自动清理，单服查询不清理其他未查询服务器
+            deleted_servers = await auto_cleanup_servers(json_path_str)
+            yield event.plain_result("\n".join(status_lines))
             if deleted_servers:
                 cleanup_message = "自动清理完成，以下服务器因10天未查询成功已被删除:\n"
                 for server in deleted_servers:
                     last_success_date = datetime.fromtimestamp(server['last_success_time']).strftime('%Y-%m-%d %H:%M:%S')
                     cleanup_message += f"• {server['name']} (ID: {server['id']}) - 地址: {server['host']} - 最后成功: {last_success_date}\n"
-                # 先发送查询结果，再提示清理
-                if message_chain:
-                    yield event.chain_result(message_chain)
                 yield event.plain_result(cleanup_message.strip())
-                return
-
-            if message_chain:
-                logger.info(f"成功生成消息链，包含 {len(message_chain)} 张图片")
-                yield event.chain_result(message_chain)
-            else:
-                logger.warning("没有可用的服务器信息")
-                yield event.plain_result("没有可用的服务器信息，请检查服务器是否在线")
-                
         except Exception as e:
             logger.error(f"执行 mc 命令时出错: {e}")
             yield event.plain_result("查询服务器信息时发生错误")
@@ -441,6 +480,33 @@ class MyPlugin(Star):
             logger.error(f"生成柱状图失败: {e}")
             yield event.plain_result("生成柱状图失败，请稍后再试。")
 
+    async def _query_and_record_server(
+        self,
+        host: str,
+        server_id: Optional[str] = None,
+        json_path: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """查询服务器，并同步记录查询状态与当前小时在线人数。"""
+        info = await get_server_status(host)
+        if not info:
+            if json_path and server_id:
+                await update_server_status(json_path, server_id, False)
+            return None
+
+        if json_path and server_id:
+            await update_server_status(json_path, server_id, True)
+            try:
+                await append_trend_point(
+                    json_path,
+                    str(server_id),
+                    int(datetime.now().timestamp()),
+                    int(info["plays_online"]),
+                )
+            except Exception as e:
+                logger.warning(f"追加柱状图数据失败 group={json_path}, sid={server_id}: {e}")
+
+        return info
+
     async def get_img(self, server_name: str, host: str, server_id: Optional[str] = None, json_path: Optional[str] = None) -> Optional[str]:
         """
         获取服务器信息图片
@@ -456,24 +522,10 @@ class MyPlugin(Star):
         """
         logger.info(f"开始获取服务器 {server_name} 的图片，主机地址: {host}")
         try:
-            info = await get_server_status(host)
+            info = await self._query_and_record_server(host, server_id, json_path)
             if not info:
                 logger.error(f"无法获取服务器 {server_name} 的状态信息")
-                # 更新查询失败状态
-                if json_path and server_id:
-                    await update_server_status(json_path, server_id, False)
                 return None
-
-            # 更新查询成功状态
-            if json_path and server_id:
-                await update_server_status(json_path, server_id, True)
-
-            # 默认对所有服务器记录小时数据：出现异常记录到日志便于排查
-            try:
-                if json_path and server_id:
-                    await append_trend_point(json_path, str(server_id), int(datetime.now().timestamp()), int(info['plays_online']))
-            except Exception as e:
-                logger.warning(f"追加柱状图数据失败 group={json_path}, sid={server_id}: {e}")
 
             info['server_name'] = server_name
             # 如果有服务器ID，则在名称前添加ID
