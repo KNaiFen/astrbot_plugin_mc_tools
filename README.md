@@ -300,6 +300,12 @@ A: 是的，所有命令都支持通过名称或ID进行操作
 
 - [AstrBot 帮助文档](https://astrbot.app)
 - [GitHub Issues](https://github.com/xiaxoi68/astrbot_mcgetter_enhanced/issues)
+
+## 开发资料
+
+- [项目结构与运行机制](docs/project-overview.md)
+- [AstrBot 插件开发接口快照](docs/astrbot-plugin-development.md)
+
 ### TODO
 
 - [ ] 定时自动查询功能
