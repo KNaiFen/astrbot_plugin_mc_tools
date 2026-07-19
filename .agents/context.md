@@ -21,7 +21,7 @@
 - `script/database.py`：四表 schema v2、CRUD、趋势事务、分层压缩和旧 JSON 原子迁移。
 - `script/mcdata_args.py`：`/mcdata` 参数兼容、单位与 365 天边界。
 - `script/trend_chart.py`：固定 21 点、最近邻缺口、北京时间标签和防过冲曲线。
-- `script/get_server_info.py`：`mcstatus` 与 CSU 玩家列表特例。
+- `script/get_server_info.py`：轻量 `mcstatus` 与单服查询时按需获取的 CSU 玩家列表。
 - `script/json_operate.py`、`script/get_img.py`：不再被当前入口引用的 `v1.x` 遗留模块。
 
 ## 数据契约
@@ -45,7 +45,7 @@
 ## 后台契约
 
 - `initialize()` 打开或迁移数据库，并启动保存句柄的后台任务。
-- 启动后立即采样，随后按整分钟对齐；同地址跨 scope 去重，并发上限 8，超时 10 秒。
+- 启动后立即轻量采样，随后按整分钟对齐；同地址跨 scope 去重，并发上限 8，排队与查询共用 10 秒超时。
 - 采样轮次由锁防重叠；失败不写 0。
 - `terminate()` 先取消并等待任务，再关闭数据库连接。
 

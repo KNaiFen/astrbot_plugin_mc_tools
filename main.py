@@ -184,35 +184,51 @@ class MyPlugin(Star):
         except (KeyError, TypeError, ValueError):
             return None
 
-    async def _query_server_status(self, host: str) -> Dict[str, Any] | None:
+    async def _query_server_status(
+        self,
+        host: str,
+        *,
+        include_players: bool = False,
+    ) -> Dict[str, Any] | None:
         semaphore = self._query_semaphore
         if semaphore is None:
             semaphore = asyncio.Semaphore(MAX_QUERY_CONCURRENCY)
             self._query_semaphore = semaphore
 
-        async with semaphore:
-            try:
-                return await asyncio.wait_for(
-                    get_server_status(host),
-                    timeout=QUERY_TIMEOUT_SECONDS,
+        async def run_query() -> Dict[str, Any] | None:
+            async with semaphore:
+                return await get_server_status(
+                    host,
+                    include_players=include_players,
                 )
-            except asyncio.TimeoutError:
-                logger.warning("服务器查询超时（%s 秒）: %s", QUERY_TIMEOUT_SECONDS, host)
-                return None
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("服务器查询失败: host=%s, error=%s", host, exc)
-                return None
+
+        try:
+            return await asyncio.wait_for(
+                run_query(),
+                timeout=QUERY_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("服务器查询超时（%s 秒）: %s", QUERY_TIMEOUT_SECONDS, host)
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("服务器查询失败: host=%s, error=%s", host, exc)
+            return None
 
     async def _query_and_record_server(
         self,
         host: str,
         server_id: Optional[str] = None,
         scope_id: Optional[str] = None,
+        *,
+        include_players: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """查询单服，并原子记录状态与成功时的当前趋势桶。"""
-        status = await self._query_server_status(host)
+        status = await self._query_server_status(
+            host,
+            include_players=include_players,
+        )
         online_count = self._online_count(status)
         if scope_id is not None and server_id is not None:
             await self.database.record_poll_results(
@@ -315,16 +331,31 @@ class MyPlugin(Star):
             else:
                 server_items = list(servers.items())
 
-            status_lines: List[str] = []
-            selected_status: Optional[Dict[str, Any]] = None
-            for server_id, server_info in server_items:
-                server_name = server_info.get("name", f"ID:{server_id}")
+            async def query_server(
+                server_id: str,
+                server_info: dict[str, Any],
+            ) -> Optional[Dict[str, Any]]:
                 host = str(server_info.get("host") or "")
-                status = await self._query_and_record_server(
+                if not host:
+                    return None
+                return await self._query_and_record_server(
                     host=host,
                     server_id=server_id,
                     scope_id=scope_id,
-                ) if host else None
+                    include_players=single_server,
+                )
+
+            statuses = await asyncio.gather(
+                *(
+                    query_server(server_id, server_info)
+                    for server_id, server_info in server_items
+                )
+            )
+
+            status_lines: List[str] = []
+            selected_status: Optional[Dict[str, Any]] = None
+            for (server_id, server_info), status in zip(server_items, statuses):
+                server_name = server_info.get("name", f"ID:{server_id}")
 
                 if status:
                     status_lines.append(

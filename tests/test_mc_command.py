@@ -222,8 +222,9 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
         }
         self.plugin.database.get_all_servers.return_value = servers
 
-        async def query_status(*, host, server_id, scope_id):
+        async def query_status(*, host, server_id, scope_id, include_players):
             self.assertEqual(scope_id, TEST_SCOPE_ID)
+            self.assertFalse(include_players)
             if host == "two.example.com":
                 return {"plays_online": 3, "players_list": ["Alice"]}
             return None
@@ -239,8 +240,18 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.plugin._query_and_record_server.await_args_list,
             [
-                call(host="two.example.com", server_id="2", scope_id=TEST_SCOPE_ID),
-                call(host="nine.example.com", server_id="9", scope_id=TEST_SCOPE_ID),
+                call(
+                    host="two.example.com",
+                    server_id="2",
+                    scope_id=TEST_SCOPE_ID,
+                    include_players=False,
+                ),
+                call(
+                    host="nine.example.com",
+                    server_id="9",
+                    scope_id=TEST_SCOPE_ID,
+                    include_players=False,
+                ),
             ],
         )
         self.plugin.database.cleanup_stale_servers.assert_awaited_once_with(TEST_SCOPE_ID)
@@ -260,8 +271,38 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
             host="nine.example.com",
             server_id="9",
             scope_id=TEST_SCOPE_ID,
+            include_players=True,
         )
         self.plugin.database.cleanup_stale_servers.assert_not_awaited()
+
+    async def test_all_server_queries_run_concurrently_but_keep_id_order(self):
+        servers = {
+            "2": {"id": 2, "name": "二号服", "host": "two.example.com"},
+            "9": {"id": 9, "name": "九号服", "host": "nine.example.com"},
+        }
+        self.plugin.database.get_all_servers.return_value = servers
+        both_started = asyncio.Event()
+        release = asyncio.Event()
+        started = 0
+
+        async def query_status(**_kwargs):
+            nonlocal started
+            started += 1
+            if started == 2:
+                both_started.set()
+            await release.wait()
+            return {"plays_online": started, "players_list": []}
+
+        self.plugin._query_and_record_server = AsyncMock(side_effect=query_status)
+        command = asyncio.create_task(collect_results(self.plugin.mcgetter(self.event)))
+        await asyncio.wait_for(both_started.wait(), timeout=1)
+        release.set()
+        results = await command
+
+        self.assertEqual(
+            results,
+            ["ID: 2 二号服：2 人在线\nID: 9 九号服：2 人在线"],
+        )
 
     async def test_single_server_reports_hidden_player_list(self):
         selected = {"id": 9, "name": "九号服", "host": "nine.example.com"}
@@ -292,7 +333,11 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_query_helper_records_success_and_trend(self):
         status = {"plays_online": 5, "players_list": ["Alice"]}
         with (
-            patch.object(MAIN, "get_server_status", AsyncMock(return_value=status)),
+            patch.object(
+                MAIN,
+                "get_server_status",
+                AsyncMock(return_value=status),
+            ) as get_status,
             patch.object(MAIN.time, "time", return_value=120),
         ):
             result = await self.plugin._query_and_record_server(
@@ -302,6 +347,10 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertIs(result, status)
+        get_status.assert_awaited_once_with(
+            "nine.example.com",
+            include_players=False,
+        )
         self.plugin.database.record_poll_results.assert_awaited_once_with(
             [("10001", "9", 5)],
             timestamp=120,
@@ -498,8 +547,9 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         active = 0
         maximum = 0
 
-        async def query(_host):
+        async def query(_host, *, include_players):
             nonlocal active, maximum
+            self.assertFalse(include_players)
             active += 1
             maximum = max(maximum, active)
             await asyncio.sleep(0.01)
@@ -514,7 +564,8 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(maximum, MAIN.MAX_QUERY_CONCURRENCY)
 
     async def test_query_timeout_becomes_failed_sample(self):
-        async def never_finishes(_host):
+        async def never_finishes(_host, *, include_players):
+            self.assertFalse(include_players)
             await asyncio.sleep(10)
 
         with (
@@ -524,6 +575,31 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
             result = await self.plugin._query_server_status("slow.example.com")
 
         self.assertIsNone(result)
+
+    async def test_query_timeout_includes_semaphore_wait(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def blocked_query(_host, *, include_players):
+            self.assertFalse(include_players)
+            entered.set()
+            await release.wait()
+            return {"plays_online": 1}
+
+        self.plugin._query_semaphore = asyncio.Semaphore(1)
+        with patch.object(MAIN, "get_server_status", side_effect=blocked_query) as query:
+            first = asyncio.create_task(self.plugin._query_server_status("first.example.com"))
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            with patch.object(MAIN, "QUERY_TIMEOUT_SECONDS", 0.01):
+                second = await self.plugin._query_server_status("queued.example.com")
+            release.set()
+            await first
+
+        self.assertIsNone(second)
+        query.assert_awaited_once_with(
+            "first.example.com",
+            include_players=False,
+        )
 
     async def test_overlapping_sampling_round_is_skipped(self):
         entered = asyncio.Event()

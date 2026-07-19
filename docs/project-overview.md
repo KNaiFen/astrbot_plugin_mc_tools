@@ -19,7 +19,7 @@
 | `script/database.py` | SQLite schema、CRUD、状态与趋势事务、分层压缩、旧 JSON 原子迁移 |
 | `script/mcdata_args.py` | `/mcdata` 时间范围、单位、上限和单参数 ID 歧义解析 |
 | `script/trend_chart.py` | 21 点最近邻采样、缺口断线、曲线与坐标轴 PNG 渲染 |
-| `script/get_server_info.py` | `mcstatus` 查询与 CSU 特例玩家列表 HTTP 请求 |
+| `script/get_server_info.py` | 轻量 `mcstatus` 查询与按需 CSU 玩家列表 HTTP 请求 |
 | `script/json_operate.py` | `v1.x` 遗留 JSON 模块；当前入口不再导入或调用 |
 | `script/get_img.py` | `v1.x` 遗留状态图片模块；当前 `/mc` 不再调用 |
 | `resource/msyh.ttf` | 趋势图中文字体 |
@@ -125,11 +125,13 @@ schema v1 会在启动时原地升级到 v2：数据表和记录保持不变，�
 - 启动后立即执行，之后睡眠到下一整分钟。
 - 每轮从 `servers` 读取全部目标，建立 `host -> targets` 映射。
 - 同地址跨 scope 只调用一次 `get_server_status()`。
-- 查询共享容量为 8 的信号量，单次由 `asyncio.wait_for()` 限制为 10 秒。
+- 查询共享容量为 8 的信号量，`asyncio.wait_for()` 包住信号量获取与实际查询，整个过程最多 10 秒。
+- 分钟采样和全服 `/mc` 只解析核心在线人数；仅单服 `/mc` 请求玩家样本或 CSU 定制玩家接口。
+- CSU 辅助接口使用 5 秒 HTTP 超时和 512 KiB 响应上限，失败时保留已经成功的 Minecraft 核心状态。
 - `_sampling_lock` 已占用时跳过新一轮，禁止重叠。
 - 一轮结果在单个事务内批量更新状态；成功时同时 UPSERT 当前 10 分钟桶，失败不写趋势点。
 
-手动 `/mc` 成功查询走相同的 `record_poll_results()` 事务。
+手动 `/mc` 成功查询走相同的 `record_poll_results()` 事务；全服查询并行发起，但按原服务器 ID 顺序生成文字。
 
 ### 小时压缩
 
