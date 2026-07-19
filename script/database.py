@@ -66,7 +66,7 @@ def _server_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
 
 
 def _is_primary_json(path: Path) -> bool:
-    if path.suffix != ".json" or path.name.endswith(".tmp"):
+    if not path.name.endswith(".json") or path.name.endswith(".tmp"):
         return False
     return not any(marker in path.name for marker in _BACKUP_MARKERS)
 
@@ -191,7 +191,7 @@ def _read_legacy_json_files(data_dir: Path, now: int) -> list[dict[str, Any]]:
         try:
             raw = json.loads(path.read_text(encoding="utf-8-sig"))
             normalized.append(
-                _normalize_legacy_data(raw, scope_id=path.stem, now=now)
+                _normalize_legacy_data(raw, scope_id=path.name[:-5], now=now)
             )
         except (OSError, json.JSONDecodeError, LegacyMigrationError) as exc:
             raise LegacyMigrationError(f"旧数据导入失败: {path.name}: {exc}") from exc
@@ -344,7 +344,7 @@ class McDatabase:
             await connection.execute("BEGIN IMMEDIATE")
             try:
                 yield connection
-            except Exception:
+            except BaseException:
                 await connection.rollback()
                 raise
             else:
@@ -639,6 +639,56 @@ class McDatabase:
                     server_id=int(server_id),
                     timestamp=int(timestamp),
                     count=int(count),
+                )
+
+    async def record_poll_results(
+        self,
+        results: Iterable[tuple[str, int | str, int | None]],
+        *,
+        timestamp: int | None = None,
+    ) -> None:
+        """批量记录查询状态；成功结果同时写入当前 10 分钟趋势桶。"""
+        recorded_at = int(timestamp if timestamp is not None else time.time())
+        async with self._transaction() as connection:
+            for scope_id, server_id, online_count in results:
+                if online_count is None:
+                    cursor = await connection.execute(
+                        """
+                        UPDATE servers
+                        SET last_failed_time = ?, failed_count = failed_count + 1
+                        WHERE scope_id = ? AND server_id = ?
+                        """,
+                        (recorded_at, scope_id, int(server_id)),
+                    )
+                    if cursor.rowcount == 0:
+                        logger.debug(
+                            "跳过已删除服务器的失败采样: scope=%s, server=%s",
+                            scope_id,
+                            server_id,
+                        )
+                    continue
+
+                cursor = await connection.execute(
+                    """
+                    UPDATE servers
+                    SET last_success_time = ?, failed_count = 0
+                    WHERE scope_id = ? AND server_id = ?
+                    """,
+                    (recorded_at, scope_id, int(server_id)),
+                )
+                if cursor.rowcount == 0:
+                    logger.debug(
+                        "跳过已删除服务器的成功采样: scope=%s, server=%s",
+                        scope_id,
+                        server_id,
+                    )
+                    continue
+                await self._upsert_point(
+                    connection,
+                    scope_id=scope_id,
+                    server_id=int(server_id),
+                    timestamp=recorded_at,
+                    count=int(online_count),
                 )
 
     async def _rollup(

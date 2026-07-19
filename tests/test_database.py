@@ -82,6 +82,55 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(points[0].resolution_minutes, TEN_MINUTES)
         self.assertEqual(points[0].sample_count, 10)
 
+    async def test_poll_results_update_status_and_only_success_writes_trend(self):
+        database = await self.open_database()
+        online = await database.add_server("100", "在线服", "online.example.com")
+        offline = await database.add_server("100", "离线服", "offline.example.com")
+
+        await database.record_poll_results(
+            [
+                ("100", online["id"], 6),
+                ("100", offline["id"], None),
+            ],
+            timestamp=12_345,
+        )
+
+        online_server = await database.get_server("100", str(online["id"]))
+        offline_server = await database.get_server("100", str(offline["id"]))
+        self.assertEqual(online_server["last_success_time"], 12_345)
+        self.assertEqual(online_server["failed_count"], 0)
+        self.assertEqual(offline_server["last_failed_time"], 12_345)
+        self.assertEqual(offline_server["failed_count"], 1)
+        self.assertEqual(
+            [
+                point.count
+                for point in await database.get_trend_points(
+                    "100", online["id"], 12_000, 13_000
+                )
+            ],
+            [6],
+        )
+        self.assertEqual(
+            await database.get_trend_points(
+                "100", offline["id"], 12_000, 13_000
+            ),
+            [],
+        )
+
+    async def test_cancelled_transaction_rolls_back_and_releases_connection(self):
+        database = await self.open_database()
+
+        with self.assertRaises(asyncio.CancelledError):
+            async with database._transaction() as connection:
+                await connection.execute(
+                    "INSERT INTO scopes(scope_id, next_id) VALUES('cancelled', 1)"
+                )
+                raise asyncio.CancelledError
+
+        server = await database.add_server("active", "可用服", "active.example.com")
+        self.assertEqual(server["id"], 1)
+        self.assertEqual(await database.get_all_servers("cancelled"), {})
+
     async def test_compaction_uses_maximum_and_is_idempotent(self):
         now = 50 * DAY_SECONDS
         database = await self.open_database(now=now)
@@ -246,6 +295,28 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(
             (self.data_dir / f"{DATABASE_FILENAME}.importing").exists()
         )
+
+    async def test_migration_preserves_empty_scope_dot_json(self):
+        (self.data_dir / ".json").write_text(
+            json.dumps(
+                {
+                    "version": "2.3",
+                    "servers": {
+                        "1": {
+                            "id": 1,
+                            "name": "私聊服",
+                            "host": "private.example.com",
+                        }
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        database = await self.open_database()
+
+        self.assertEqual((await database.get_server("", "1"))["name"], "私聊服")
 
     async def test_cleanup_uses_recent_trend_as_success(self):
         now = 100 * DAY_SECONDS

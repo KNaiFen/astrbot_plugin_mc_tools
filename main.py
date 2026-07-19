@@ -1,25 +1,29 @@
-from typing import List, Optional, Dict, Any
-from pathlib import Path
-import astrbot.core.message.components as Comp
-from astrbot.api.event import filter, AstrMessageEvent, MessageEventResult
-from astrbot.api.star import Context, Star, register, StarTools
-from astrbot.api import logger
-from .script.get_server_info import get_server_status
-from .script.get_img import generate_server_info_image
-from .script.bar_chart import generate_bar_chart_image
-from .script.json_operate import (
-    read_json, add_data, del_data, update_data, 
-    get_all_servers, get_server_info, get_server_by_name,
-    update_server_status, auto_cleanup_servers,
-    append_trend_point, get_trend_history, get_all_trend_histories
-)
+from __future__ import annotations
+
 import asyncio
 import re
-from datetime import datetime, timedelta
+import time
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
-# 常量定义
+import astrbot.api.message_components as Comp
+from astrbot.api import logger
+from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
+from astrbot.api.star import Context, Star, StarTools, register
+
+from .script.bar_chart import generate_bar_chart_image
+from .script.database import McDatabase, TrendPoint
+from .script.get_server_info import get_server_status
+
+
+PLUGIN_DATA_NAME = "astrbot_mcgetter"
+MAX_QUERY_CONCURRENCY = 8
+QUERY_TIMEOUT_SECONDS = 10
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
 HELP_INFO = """
-mchelp 
+/mchelp
 --查看帮助
 
 /mc [服务器名称/ID]
@@ -28,130 +32,255 @@ mchelp
 
 /mcadd 服务器名称 服务器地址 [force]
 --添加要查询的服务器
---force: 可选参数，设为True时跳过预查询检查强制添加
+--force: 可选参数，设为 True 时跳过预查询检查强制添加
 
 /mcget 服务器名称/ID
 --获取指定服务器的地址信息
 
-/mcdel 服务器名称/ID 
+/mcdel 服务器名称/ID
 --删除服务器
 
 /mcup 服务器名称/ID [新名称] [新地址]
 --更新服务器信息
 
 /mclist
---列出所有服务器及其ID
+--列出所有服务器及其 ID
 
 /mccleanup
---手动触发自动清理（删除10天未查询成功的服务器）
+--手动清理 10 天未查询成功的服务器
 
 /mcdata [服务器名称/ID] [小时数=24]
---输出当前群全部或指定服务器在最近N小时的在线人数柱状图
+--输出当前群全部或指定服务器最近 N 小时的在线人数趋势图
 """
 
-@register("astrbot_mcgetter_enhanced", "薄暝", "查询mc服务器信息和玩家列表,在线人数柱状图,渲染为图片(修改自QiChen的mcgetter)", "1.5.0")
-class MyPlugin(Star):
-    """Minecraft服务器信息查询插件"""
-    
-    def __init__(self, context: Context):
-        """
-        初始化插件
 
-        Args:
-            context: 插件上下文
-        """
+@register(
+    "astrbot_mcgetter_enhanced",
+    "薄暝",
+    "查询 MC 服务器信息、玩家列表和在线人数趋势",
+    "1.5.0",
+)
+class MyPlugin(Star):
+    """Minecraft 服务器状态和趋势查询插件。"""
+
+    def __init__(self, context: Context):
         super().__init__(context)
-        logger.info("MyPlugin 初始化完成")
-        # 启动每小时柱状图数据采样后台任务（单例，默认对所有已配置服务器启用）
-        self._trend_task: Optional[asyncio.Task] = None
-        if getattr(self, "_trend_task", None) is None:
-            self._trend_task = asyncio.create_task(self._bar_data_loop())
+        self._database: McDatabase | None = None
+        self._trend_task: asyncio.Task[None] | None = None
+        self._sampling_lock: asyncio.Lock | None = None
+        self._query_semaphore: asyncio.Semaphore | None = None
+        self._last_compaction_hour: int | None = None
+
+    async def initialize(self) -> None:
+        if self._database is not None:
+            return
+
+        data_dir = StarTools.get_data_dir(PLUGIN_DATA_NAME)
+        try:
+            self._database = await McDatabase.open_or_migrate(data_dir)
+        except Exception:
+            logger.exception("SQLite 初始化或旧 JSON 迁移失败，插件无法启动")
+            raise
+
+        self._sampling_lock = asyncio.Lock()
+        self._query_semaphore = asyncio.Semaphore(MAX_QUERY_CONCURRENCY)
+        self._last_compaction_hour = None
+        self._trend_task = asyncio.create_task(
+            self._sampling_loop(),
+            name="astrbot-mcgetter-sampling",
+        )
+        logger.info("MCGetter SQLite 初始化完成，分钟采样任务已启动")
+
+    async def terminate(self) -> None:
+        task = self._trend_task
+        self._trend_task = None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.warning("停止分钟采样任务时发生异常: %s", exc)
+
+        database = self._database
+        self._database = None
+        if database is not None:
+            await database.close()
+        logger.info("MCGetter 后台任务和 SQLite 连接已关闭")
+
+    @property
+    def database(self) -> McDatabase:
+        if self._database is None:
+            raise RuntimeError("插件数据库尚未初始化")
+        return self._database
+
+    @staticmethod
+    def _scope_id(event: AstrMessageEvent) -> str:
+        return str(event.get_group_id())
+
+    @staticmethod
+    def _seconds_until_next_minute(now: float) -> float:
+        remainder = now % 60
+        return 60.0 if remainder == 0 else 60.0 - remainder
+
+    @staticmethod
+    def _online_count(status: Dict[str, Any] | None) -> int | None:
+        if not status:
+            return None
+        try:
+            return max(0, int(status["plays_online"]))
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    async def _query_server_status(self, host: str) -> Dict[str, Any] | None:
+        semaphore = self._query_semaphore
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(MAX_QUERY_CONCURRENCY)
+            self._query_semaphore = semaphore
+
+        async with semaphore:
+            try:
+                return await asyncio.wait_for(
+                    get_server_status(host),
+                    timeout=QUERY_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("服务器查询超时（%s 秒）: %s", QUERY_TIMEOUT_SECONDS, host)
+                return None
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("服务器查询失败: host=%s, error=%s", host, exc)
+                return None
+
+    async def _query_and_record_server(
+        self,
+        host: str,
+        server_id: Optional[str] = None,
+        scope_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """查询单服，并原子记录状态与成功时的当前趋势桶。"""
+        status = await self._query_server_status(host)
+        online_count = self._online_count(status)
+        if scope_id is not None and server_id is not None:
+            await self.database.record_poll_results(
+                [(scope_id, server_id, online_count)],
+                timestamp=int(time.time()),
+            )
+        return status if online_count is not None else None
+
+    async def _sample_all_servers(self) -> bool:
+        lock = self._sampling_lock
+        if lock is None:
+            lock = asyncio.Lock()
+            self._sampling_lock = lock
+        if lock.locked():
+            logger.warning("上一轮服务器采样尚未结束，本轮已跳过")
+            return False
+
+        async with lock:
+            targets = await self.database.get_all_server_targets()
+            host_map: dict[str, list[dict[str, Any]]] = {}
+            for target in targets:
+                host = str(target.get("host") or "").strip()
+                if host:
+                    host_map.setdefault(host, []).append(target)
+
+            sampled_at = int(time.time())
+
+            async def query(host: str) -> tuple[str, int | None]:
+                status = await self._query_server_status(host)
+                return host, self._online_count(status)
+
+            host_results = await asyncio.gather(
+                *(query(host) for host in host_map),
+            )
+            poll_results: list[tuple[str, int, int | None]] = []
+            for host, online_count in host_results:
+                for target in host_map[host]:
+                    poll_results.append(
+                        (
+                            str(target["scope_id"]),
+                            int(target["id"]),
+                            online_count,
+                        )
+                    )
+
+            if poll_results:
+                await self.database.record_poll_results(
+                    poll_results,
+                    timestamp=sampled_at,
+                )
+            logger.debug(
+                "分钟采样完成: unique_hosts=%s, targets=%s",
+                len(host_map),
+                len(poll_results),
+            )
+            return True
+
+    async def _sampling_loop(self) -> None:
+        """启动后立即采样，此后按整分钟对齐，并每小时幂等压缩。"""
+        while True:
+            try:
+                await self._sample_all_servers()
+                now = int(time.time())
+                current_hour = now // 3600
+                if self._last_compaction_hour != current_hour:
+                    await self.database.compact(now=now)
+                    self._last_compaction_hour = current_hour
+                await asyncio.sleep(self._seconds_until_next_minute(time.time()))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("分钟采样循环异常: %s", exc)
+                await asyncio.sleep(self._seconds_until_next_minute(time.time()))
 
     @filter.command("mchelp")
     async def get_help(self, event: AstrMessageEvent) -> MessageEventResult:
-        """
-        显示帮助信息
-
-        Args:
-            event: 消息事件
-
-        Returns:
-            包含帮助信息的消息结果
-        """
         yield event.plain_result(HELP_INFO)
 
     @filter.command("mc")
-    async def mcgetter(self, event: AstrMessageEvent, identifier: Optional[str] = None) -> Optional[MessageEventResult]:
-        """
-        查询全部或指定服务器的当前在线状态
-
-        Args:
-            event: 消息事件
-            identifier: 服务器名称或ID；不传时查询全部服务器
-
-        Returns:
-            全服文字摘要，或包含玩家名单的单服文字详情
-        """
-        logger.info(f"开始执行 mc 命令: identifier={identifier!r}")
+    async def mcgetter(
+        self,
+        event: AstrMessageEvent,
+        identifier: Optional[str] = None,
+    ) -> Optional[MessageEventResult]:
+        """查询全部或指定服务器的当前在线状态。"""
         try:
-            group_id = event.get_group_id()
-            logger.info(f"获取到群组ID: {group_id}")
-
-            json_path = await self.get_json_path(group_id)
-            logger.info(f"JSON文件路径: {json_path}")
-
-            json_path_str = str(json_path)
-            json_data = await read_json(json_path_str)
-            if not json_data or not json_data.get("servers"):
-                logger.warning("JSON数据为空或没有服务器")
+            scope_id = self._scope_id(event)
+            servers = await self.database.get_all_servers(scope_id)
+            if not servers:
                 yield event.plain_result("请先使用 /mcadd 添加服务器")
                 return
 
-            servers = json_data.get("servers", {})
             single_server = identifier is not None
             if single_server:
-                identifier = str(identifier)
-                selected = None
-                if identifier in servers:
-                    selected = (identifier, servers[identifier])
-                else:
-                    selected = get_server_by_name(json_data, identifier)
-
+                selected = await self.database.get_server(scope_id, str(identifier))
                 if selected is None:
                     yield event.plain_result(f"没有找到服务器 {identifier}")
                     return
-                server_items = [selected]
+                server_items = [(str(selected["id"]), selected)]
             else:
-                server_items = sorted(
-                    servers.items(),
-                    key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 1_000_000_000,
-                )
+                server_items = list(servers.items())
 
             status_lines: List[str] = []
             selected_status: Optional[Dict[str, Any]] = None
             for server_id, server_info in server_items:
                 server_name = server_info.get("name", f"ID:{server_id}")
-                host = server_info.get("host")
-                try:
-                    logger.info(f"正在查询服务器: {server_name} (ID: {server_id})")
-                    if host:
-                        status = await self._query_and_record_server(
-                            host=host,
-                            server_id=str(server_id),
-                            json_path=json_path_str,
-                        )
-                    else:
-                        status = None
-                except Exception as e:
-                    logger.error(f"查询服务器 {server_name} (ID: {server_id}) 时出错: {e}")
-                    status = None
+                host = str(server_info.get("host") or "")
+                status = await self._query_and_record_server(
+                    host=host,
+                    server_id=server_id,
+                    scope_id=scope_id,
+                ) if host else None
 
                 if status:
-                    online_count = int(status.get("plays_online", 0) or 0)
-                    status_lines.append(f"{server_name}：{online_count} 人在线")
+                    status_lines.append(
+                        f"{server_name}：{self._online_count(status) or 0} 人在线"
+                    )
                 else:
                     status_lines.append(f"{server_name}：无法连接")
-
                 if single_server:
                     selected_status = status
 
@@ -164,449 +293,269 @@ class MyPlugin(Star):
                     ]
                     if players:
                         status_lines.append(f"在线玩家：{'、'.join(players)}")
-                    elif int(selected_status.get("plays_online", 0) or 0) == 0:
+                    elif (self._online_count(selected_status) or 0) == 0:
                         status_lines.append("在线玩家：无")
                     else:
                         status_lines.append("在线玩家：服务器未提供玩家名单")
-
                 yield event.plain_result("\n".join(status_lines))
                 return
 
-            # 全服查询更新完成后再执行自动清理，单服查询不清理其他未查询服务器
-            deleted_servers = await auto_cleanup_servers(json_path_str)
+            deleted_servers = await self.database.cleanup_stale_servers(scope_id)
             yield event.plain_result("\n".join(status_lines))
             if deleted_servers:
-                cleanup_message = "自动清理完成，以下服务器因10天未查询成功已被删除:\n"
-                for server in deleted_servers:
-                    last_success_date = datetime.fromtimestamp(server['last_success_time']).strftime('%Y-%m-%d %H:%M:%S')
-                    cleanup_message += f"• {server['name']} (ID: {server['id']}) - 地址: {server['host']} - 最后成功: {last_success_date}\n"
-                yield event.plain_result(cleanup_message.strip())
-        except Exception as e:
-            logger.error(f"执行 mc 命令时出错: {e}")
+                yield event.plain_result(self._format_cleanup_message(deleted_servers))
+        except Exception as exc:
+            logger.exception("执行 mc 命令时出错: %s", exc)
             yield event.plain_result("查询服务器信息时发生错误")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("mcadd")
-    async def mcadd(self, event: AstrMessageEvent, name: str, host: str, force: bool = False) -> MessageEventResult:
-        """
-        添加新的服务器
-
-        Args:
-            event: 消息事件
-            name: 服务器名称
-            host: 服务器地址
-            force: 是否强制添加（跳过预查询检查）
-
-        Returns:
-            操作结果消息
-        """
-        logger.info(f"开始执行 mcadd 命令: {name} -> {host}, force: {force}")
-        
+    async def mcadd(
+        self,
+        event: AstrMessageEvent,
+        name: str,
+        host: str,
+        force: bool = False,
+    ) -> MessageEventResult:
         try:
-            # 检查host合法性
-            if not re.match(r'^[a-zA-Z0-9.:-]+$', host):
+            if not re.fullmatch(r"[a-zA-Z0-9.:-]+", host):
                 yield event.plain_result("服务器地址格式不正确，只能包含字母、数字和符号.:-")
                 return
-            elif await get_server_status(host) is None and not force:
-                yield event.plain_result("预查询失败，请检查服务器是否在线或地址是否正确，或在完整的/mcadd命令后加上True 强制添加")
+
+            checked_status = None
+            if not force:
+                checked_status = await self._query_server_status(host)
+                if self._online_count(checked_status) is None:
+                    yield event.plain_result(
+                        "预查询失败，请检查服务器是否在线或地址是否正确，或在完整的 /mcadd 命令后加上 True 强制添加"
+                    )
+                    return
+
+            scope_id = self._scope_id(event)
+            duplicate = await self.database.find_server_by_host(scope_id, host)
+            if duplicate:
+                yield event.plain_result(
+                    f"已存在相同地址的服务器 {duplicate['name']} (ID: {duplicate['id']})"
+                )
                 return
-                
-            group_id = event.get_group_id()
-            json_path = await self.get_json_path(group_id)
-            
-            # 检查当前地址是否已存在
-            try:
-                json_data = await read_json(json_path)
-                servers = json_data.get("servers", {})
-                if servers:
-                    for server_id, server_info in servers.items():
-                        if server_info['host'] == host:
-                            yield event.plain_result(f"已存在相同地址的服务器 {server_info['name']} (ID: {server_id})")
-                            return
-            except Exception as e:
-                logger.error(f"检查服务器地址时出错: {e}")
-                yield event.plain_result("检查服务器地址时发生错误")
-                return
-                
-            if await add_data(json_path, name, host):
-                # 获取新添加的服务器ID
-                json_data = await read_json(json_path)
-                servers = json_data.get("servers", {})
-                for server_id, server_info in servers.items():
-                    if server_info['name'] == name and server_info['host'] == host:
-                        yield event.plain_result(f"成功添加服务器 {name} (ID: {server_id})")
-                        return
-                yield event.plain_result(f"成功添加服务器 {name}")
-            else:
+
+            server = await self.database.add_server(scope_id, name, host)
+            if server is None:
                 yield event.plain_result(f"无法添加 {name}，请检查是否已存在")
-                
-        except Exception as e:
-            logger.error(f"执行 mcadd 命令时出错: {e}")
+                return
+
+            online_count = self._online_count(checked_status)
+            if online_count is not None:
+                await self.database.record_poll_results(
+                    [(scope_id, server["id"], online_count)],
+                    timestamp=int(time.time()),
+                )
+            yield event.plain_result(f"成功添加服务器 {name} (ID: {server['id']})")
+        except Exception as exc:
+            logger.exception("执行 mcadd 命令时出错: %s", exc)
             yield event.plain_result("添加服务器时发生错误")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("mcdel")
-    async def mcdel(self, event: AstrMessageEvent, identifier: str) -> MessageEventResult:
-        """
-        删除指定的服务器（支持通过名称或ID删除）
-
-        Args:
-            event: 消息事件
-            identifier: 要删除的服务器名称或ID
-
-        Returns:
-            操作结果消息
-        """
-        logger.info(f"开始执行 mcdel 命令: {identifier}")
+    async def mcdel(
+        self,
+        event: AstrMessageEvent,
+        identifier: str,
+    ) -> MessageEventResult:
         try:
-            group_id = event.get_group_id()
-            json_path = await self.get_json_path(group_id)
-            
-            if await del_data(json_path, identifier):
+            deleted = await self.database.delete_server(
+                self._scope_id(event),
+                str(identifier),
+            )
+            if deleted:
                 yield event.plain_result(f"成功删除服务器 {identifier}")
             else:
                 yield event.plain_result(f"无法删除 {identifier}，请检查是否存在")
-                
-        except Exception as e:
-            logger.error(f"执行 mcdel 命令时出错: {e}")
+        except Exception as exc:
+            logger.exception("执行 mcdel 命令时出错: %s", exc)
             yield event.plain_result("删除服务器时发生错误")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("mcget")
-    async def mcget(self, event: AstrMessageEvent, identifier: str) -> MessageEventResult:
-        """
-        获取指定服务器的信息（支持通过名称或ID查找）
-        """
-        logger.info(f"开始执行 mcget 命令: {identifier}")
+    async def mcget(
+        self,
+        event: AstrMessageEvent,
+        identifier: str,
+    ) -> MessageEventResult:
         try:
-            group_id = event.get_group_id()
-            json_path = await self.get_json_path(group_id)
-            
-            server_info = await get_server_info(json_path, identifier)
-            if not server_info:
+            server = await self.database.get_server(
+                self._scope_id(event),
+                str(identifier),
+            )
+            if not server:
                 yield event.plain_result(f"没有找到服务器 {identifier}")
                 return
-                
-            yield event.plain_result(f"{server_info['name']} (ID: {server_info['id']}) 的地址是:")
-            yield event.plain_result(f"{server_info['host']}")
-            
-        except Exception as e:
-            logger.error(f"执行 mcget 命令时出错: {e}")
+            yield event.plain_result(
+                f"{server['name']} (ID: {server['id']}) 的地址是:"
+            )
+            yield event.plain_result(server["host"])
+        except Exception as exc:
+            logger.exception("执行 mcget 命令时出错: %s", exc)
             yield event.plain_result("获取服务器信息时发生错误")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("mcup")
-    async def mcup(self, event: AstrMessageEvent, identifier: str, new_name: Optional[str] = None, new_host: Optional[str] = None) -> MessageEventResult:
-        """
-        更新服务器信息（支持通过名称或ID更新）
-
-        Args:
-            event: 消息事件
-            identifier: 要更新的服务器名称或ID
-            new_name: 新的服务器名称（可选）
-            new_host: 新的服务器地址（可选）
-
-        Returns:
-            操作结果消息
-        """
-        logger.info(f"开始执行 mcup 命令: {identifier}, new_name: {new_name}, new_host: {new_host}")
-        
+    async def mcup(
+        self,
+        event: AstrMessageEvent,
+        identifier: str,
+        new_name: Optional[str] = None,
+        new_host: Optional[str] = None,
+    ) -> MessageEventResult:
         try:
             if not new_name and not new_host:
                 yield event.plain_result("请提供要更新的信息（新名称或新地址）")
                 return
-                
-            # 如果提供了新地址，检查格式
-            if new_host and not re.match(r'^[a-zA-Z0-9.:-]+$', new_host):
+            if new_host and not re.fullmatch(r"[a-zA-Z0-9.:-]+", new_host):
                 yield event.plain_result("服务器地址格式不正确，只能包含字母、数字和符号.:-")
                 return
-                
-            group_id = event.get_group_id()
-            json_path = await self.get_json_path(group_id)
-            
-            if await update_data(json_path, identifier, new_name, new_host):
-                # 获取更新后的服务器信息
-                updated_info = await get_server_info(json_path, identifier)
-                if updated_info:
-                    yield event.plain_result(f"成功更新服务器信息: {updated_info['name']} (ID: {updated_info['id']})")
-                else:
-                    yield event.plain_result(f"成功更新服务器 {identifier}")
+
+            updated = await self.database.update_server(
+                self._scope_id(event),
+                str(identifier),
+                new_name,
+                new_host,
+            )
+            if updated:
+                yield event.plain_result(
+                    f"成功更新服务器信息: {updated['name']} (ID: {updated['id']})"
+                )
             else:
-                yield event.plain_result(f"无法更新 {identifier}，请检查是否存在或名称是否冲突")
-                
-        except Exception as e:
-            logger.error(f"执行 mcup 命令时出错: {e}")
+                yield event.plain_result(
+                    f"无法更新 {identifier}，请检查是否存在或名称是否冲突"
+                )
+        except Exception as exc:
+            logger.exception("执行 mcup 命令时出错: %s", exc)
             yield event.plain_result("更新服务器信息时发生错误")
 
     @filter.command("mclist")
     async def mclist(self, event: AstrMessageEvent) -> MessageEventResult:
-        """
-        列出所有服务器及其ID
-        """
-        logger.info("开始执行 mclist 命令")
         try:
-            group_id = event.get_group_id()
-            json_path = await self.get_json_path(group_id)
-            
-            servers = await get_all_servers(json_path)
+            servers = await self.database.get_all_servers(self._scope_id(event))
             if not servers:
                 yield event.plain_result("没有保存的服务器")
                 return
-                
-            server_list = "当前保存的服务器列表:\n"
-            for server_id, server_info in sorted(servers.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 1_000_000_000):
-                server_list += f"ID: {server_id}, 名称: {server_info['name']}, 地址: {server_info['host']}\n"
-                
-            yield event.plain_result(server_list.strip())
-            
-        except Exception as e:
-            logger.error(f"执行 mclist 命令时出错: {e}")
+            lines = ["当前保存的服务器列表:"]
+            lines.extend(
+                f"ID: {server_id}, 名称: {server['name']}, 地址: {server['host']}"
+                for server_id, server in servers.items()
+            )
+            yield event.plain_result("\n".join(lines))
+        except Exception as exc:
+            logger.exception("执行 mclist 命令时出错: %s", exc)
             yield event.plain_result("获取服务器列表时发生错误")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("mccleanup")
     async def mccleanup(self, event: AstrMessageEvent) -> MessageEventResult:
-        """
-        手动触发自动清理（删除10天未查询成功的服务器）
-        """
-        logger.info("开始执行 mccleanup 命令")
         try:
-            group_id = event.get_group_id()
-            json_path = await self.get_json_path(group_id)
-            
-            deleted_servers = await auto_cleanup_servers(json_path)
-            if deleted_servers:
-                cleanup_message = "自动清理完成，以下服务器因10天未查询成功已被删除:\n"
-                for server in deleted_servers:
-                    last_success_date = datetime.fromtimestamp(server['last_success_time']).strftime('%Y-%m-%d %H:%M:%S')
-                    cleanup_message += f"• {server['name']} (ID: {server['id']}) - 地址: {server['host']} - 最后成功: {last_success_date}\n"
-                yield event.plain_result(cleanup_message.strip())
+            deleted = await self.database.cleanup_stale_servers(self._scope_id(event))
+            if deleted:
+                yield event.plain_result(self._format_cleanup_message(deleted))
             else:
                 yield event.plain_result("没有需要清理的服务器")
-                
-        except Exception as e:
-            logger.error(f"执行 mccleanup 命令时出错: {e}")
+        except Exception as exc:
+            logger.exception("自动清理时发生错误: %s", exc)
             yield event.plain_result("自动清理时发生错误")
 
+    @staticmethod
+    def _format_cleanup_message(servers: list[dict[str, Any]]) -> str:
+        lines = ["自动清理完成，以下服务器因 10 天未查询成功已被删除:"]
+        for server in servers:
+            timestamp = server.get("last_success_time")
+            if timestamp:
+                last_success = datetime.fromtimestamp(
+                    int(timestamp),
+                    SHANGHAI_TZ,
+                ).strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                last_success = "无记录"
+            lines.append(
+                f"- {server['name']} (ID: {server['id']}) - 地址: {server['host']} - 最后成功: {last_success}"
+            )
+        return "\n".join(lines)
+
     @filter.command("mcdata")
-    async def mcdata(self, event: AstrMessageEvent, identifier: Optional[str] = None, hours: int = 24) -> Optional[MessageEventResult]:
-        """输出当前群全部或指定服务器最近N小时（默认24）的在线人数柱状图。"""
+    async def mcdata(
+        self,
+        event: AstrMessageEvent,
+        identifier: Optional[str] = None,
+        hours: int = 24,
+    ) -> Optional[MessageEventResult]:
+        """兼容旧参数的 SQLite 趋势查询；完整时间单位解析由曲线图阶段提供。"""
         try:
-            group_id = event.get_group_id()
-            json_path = await self.get_json_path(group_id)
-            servers = await get_all_servers(str(json_path))
+            scope_id = self._scope_id(event)
+            servers = await self.database.get_all_servers(scope_id)
             if not servers:
                 yield event.plain_result("当前群无已配置服务器，请先使用 /mcadd 添加。")
                 return
 
-            logger.info(f"mcdata 参数: identifier={identifier!r}, hours={hours!r}")
-
-            # 解析参数：
-            # - 单参数为纯数字且没有同ID服务器时 → 作为小时数（全部服务器）
-            # - 否则 → 作为服务器名称/ID（统一转为字符串）
             if identifier is not None:
-                ident_str = str(identifier)
-                if ident_str.isdigit():
-                    maybe = await get_server_info(str(json_path), ident_str)
-                    if maybe is None:
-                        # 视为小时数
-                        try:
-                            hours = int(ident_str)
-                            identifier = None
-                        except Exception:
-                            identifier = ident_str
-                    else:
-                        identifier = ident_str
-                else:
-                    identifier = ident_str
+                identifier = str(identifier)
+                if identifier.isdigit():
+                    maybe_server = await self.database.get_server(scope_id, identifier)
+                    if maybe_server is None:
+                        hours = int(identifier)
+                        identifier = None
 
-            # 规范化 hours 范围
             try:
-                hours = int(hours)
-            except Exception:
-                hours = 24
-            hours = max(1, min(168, hours))
-            logger.info(f"mcdata 解析后: target={'ALL' if not identifier else identifier}, hours={hours}")
+                normalized_hours = max(1, min(168, int(hours)))
+            except (TypeError, ValueError):
+                normalized_hours = 24
+            end_time = int(time.time())
+            start_time = end_time - normalized_hours * 3600
+
+            selected_servers: list[dict[str, Any]]
+            if identifier:
+                server = await self.database.get_server(scope_id, identifier)
+                if server is None:
+                    yield event.plain_result(f"没有找到服务器 {identifier}")
+                    return
+                selected_servers = [server]
+            else:
+                selected_servers = list(servers.values())
 
             images: List[Comp.Image] = []
-            if identifier:
-                # 单服务器模式
-                try:
-                    sinfo = await get_server_info(str(json_path), identifier)
-                    if not sinfo:
-                        yield event.plain_result(f"没有找到服务器 {identifier}")
-                        return
-                    sid = str(sinfo.get("id"))
-                    name = sinfo.get("name", f"ID:{sid}")
-                    # 与 mc 行为对齐：当前不可达则跳过
-                    host = sinfo.get("host")
-                    status_now = await get_server_status(host) if host else None
-                    if not status_now:
-                        yield event.plain_result(f"{name} 当前不可达，已跳过")
-                        return
-                    hist = await get_trend_history(str(json_path), sid, hours=hours)
-                    img_b64 = generate_bar_chart_image(hist or [], name, hours=hours)
-                    images.append(Comp.Image.fromBase64(img_b64))
-                except Exception as ie:
-                    logger.error(f"mcdata 单服生成失败: id={identifier}, hours={hours}, err={ie}")
-                    raise
-            else:
-                # 全部服务器模式
-                try:
-                    all_hist = await get_all_trend_histories(str(json_path), hours=hours)
-                    for sid, sinfo in sorted(servers.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 1_000_000_000):
-                        name = sinfo.get("name", f"ID:{sid}")
-                        host = sinfo.get("host")
-                        # 与 mc 行为对齐：当前不可达则跳过该服
-                        try:
-                            status_now = await get_server_status(host) if host else None
-                        except Exception as ie:
-                            logger.debug(f"mcdata 全服检测失败: {name} host={host} err={ie}")
-                            status_now = None
-                        if not status_now:
-                            continue
-                        hist = all_hist.get(str(sid), [])
-                        img_b64 = generate_bar_chart_image(hist or [], name, hours=hours)
-                        images.append(Comp.Image.fromBase64(img_b64))
-                except Exception as ie:
-                    logger.error(f"mcdata 全服生成失败: hours={hours}, err={ie}")
-                    raise
+            for server in selected_servers:
+                points = await self.database.get_trend_points(
+                    scope_id,
+                    server["id"],
+                    start_time,
+                    end_time,
+                )
+                history = self._points_in_window(points, start_time, end_time)
+                if not history:
+                    continue
+                image_base64 = generate_bar_chart_image(
+                    history,
+                    server["name"],
+                    hours=normalized_hours,
+                )
+                images.append(Comp.Image.fromBase64(image_base64))
 
             if images:
                 yield event.chain_result(images)
+            elif identifier:
+                yield event.plain_result("指定时段内暂无该服务器的趋势数据。")
             else:
-                yield event.plain_result("暂无柱状图数据，稍后再试。")
-        except Exception as e:
-            logger.error(f"生成柱状图失败: {e}")
-            yield event.plain_result("生成柱状图失败，请稍后再试。")
+                yield event.plain_result("指定时段内暂无服务器趋势数据。")
+        except Exception as exc:
+            logger.exception("生成趋势图失败: %s", exc)
+            yield event.plain_result("生成趋势图失败，请稍后再试。")
 
-    async def _query_and_record_server(
-        self,
-        host: str,
-        server_id: Optional[str] = None,
-        json_path: Optional[str] = None,
-    ) -> Optional[Dict[str, Any]]:
-        """查询服务器，并同步记录查询状态与当前小时在线人数。"""
-        info = await get_server_status(host)
-        if not info:
-            if json_path and server_id:
-                await update_server_status(json_path, server_id, False)
-            return None
-
-        if json_path and server_id:
-            await update_server_status(json_path, server_id, True)
-            try:
-                await append_trend_point(
-                    json_path,
-                    str(server_id),
-                    int(datetime.now().timestamp()),
-                    int(info["plays_online"]),
-                )
-            except Exception as e:
-                logger.warning(f"追加柱状图数据失败 group={json_path}, sid={server_id}: {e}")
-
-        return info
-
-    async def get_img(self, server_name: str, host: str, server_id: Optional[str] = None, json_path: Optional[str] = None) -> Optional[str]:
-        """
-        获取服务器信息图片
-
-        Args:
-            server_name: 服务器名称
-            host: 服务器地址
-            server_id: 服务器ID（可选）
-            json_path: JSON文件路径（用于更新状态）
-
-        Returns:
-            图片的base64编码字符串，如果获取失败则返回None
-        """
-        logger.info(f"开始获取服务器 {server_name} 的图片，主机地址: {host}")
-        try:
-            info = await self._query_and_record_server(host, server_id, json_path)
-            if not info:
-                logger.error(f"无法获取服务器 {server_name} 的状态信息")
-                return None
-
-            info['server_name'] = server_name
-            # 如果有服务器ID，则在名称前添加ID
-            display_name = f"[{server_id}]{server_name}" if server_id else server_name
-            
-            mcinfo_img = await generate_server_info_image(
-                players_list=info['players_list'],
-                latency=info['latency'],
-                server_name=display_name,
-                plays_max=info['plays_max'],
-                plays_online=info['plays_online'],
-                server_version=info['server_version'],
-                icon_base64=info['icon_base64'],
-                host_address=info.get('host', host)
-            )
-            logger.info(f"成功生成服务器 {server_name} 的图片")
-            return mcinfo_img
-            
-        except Exception as e:
-            logger.error(f"获取服务器 {server_name} 的图片时出错: {e}")
-            # 更新查询失败状态
-            if json_path and server_id:
-                await update_server_status(json_path, server_id, False)
-            return None
-
-    async def get_json_path(self, group_id: str) -> Path:
-        """
-        获取群组的JSON配置文件路径
-
-        Args:
-            group_id: 群组ID
-
-        Returns:
-            JSON文件的Path对象
-        """
-        data_path = StarTools.get_data_dir("astrbot_mcgetter")
-        json_path = data_path / f'{group_id}.json'
-        json_path.parent.mkdir(parents=True, exist_ok=True)
-        logger.info(f"群号 {group_id} 的 JSON 文件路径: {json_path}")
-        return json_path
-
-    async def _bar_data_loop(self):
-        """每小时扫描所有群配置，按 host 去重采样一次并写回所有群，保证跨群一致。"""
-        while True:
-            try:
-                data_dir = StarTools.get_data_dir("astrbot_mcgetter")
-                host_map: Dict[str, list] = {}
-                if data_dir.exists():
-                    # 先构建 host → [(json_path, sid), ...] 的映射
-                    for p in data_dir.glob("*.json"):
-                        try:
-                            data = await read_json(str(p))
-                            servers = data.get("servers", {})
-                            for sid, sinfo in servers.items():
-                                host = (sinfo or {}).get("host")
-                                if not host:
-                                    continue
-                                host_map.setdefault(str(host), []).append((str(p), str(sid)))
-                        except Exception as e:
-                            logger.warning(f"数据采样预处理失败: {p.name}: {e}")
-
-                # 逐 host 采样一次，并写回所有关联群文件
-                now_ts = int(datetime.now().timestamp())
-                for host, targets in host_map.items():
-                    try:
-                        status = await get_server_status(host)
-                        if status and isinstance(status.get("plays_online"), int):
-                            cnt = int(status["plays_online"])
-                            for json_path, sid in targets:
-                                try:
-                                    await append_trend_point(json_path, sid, now_ts, cnt)
-                                except Exception as ie:
-                                    logger.debug(f"写入柱状图数据失败 host={host} file={json_path} sid={sid}: {ie}")
-                    except Exception as ie:
-                        logger.debug(f"host 采样失败 host={host}: {ie}")
-
-                # 计算距离下个整点的秒数
-                now = datetime.now()
-                next_hour = (now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1))
-                sleep_seconds = max(10, int((next_hour - now).total_seconds()))
-                await asyncio.sleep(sleep_seconds)
-            except Exception as e:
-                logger.error(f"数据采样循环异常: {e}")
-                await asyncio.sleep(300)
+    @staticmethod
+    def _points_in_window(
+        points: list[TrendPoint],
+        start_time: int,
+        end_time: int,
+    ) -> list[dict[str, int]]:
+        return [
+            {"ts": point.timestamp, "count": point.count}
+            for point in points
+            if start_time <= point.timestamp <= end_time
+        ]

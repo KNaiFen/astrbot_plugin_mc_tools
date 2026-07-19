@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import logging
 import sys
@@ -25,11 +26,11 @@ async def _async_noop(*_args, **_kwargs):
 def _install_astrbot_stubs() -> None:
     astrbot = types.ModuleType("astrbot")
     astrbot.__path__ = []
-    core = types.ModuleType("astrbot.core")
-    core.__path__ = []
-    message = types.ModuleType("astrbot.core.message")
-    message.__path__ = []
-    components = types.ModuleType("astrbot.core.message.components")
+    api = types.ModuleType("astrbot.api")
+    api.__path__ = []
+    api.logger = logging.getLogger("astrbot-test")
+
+    components = types.ModuleType("astrbot.api.message_components")
 
     class Image:
         @staticmethod
@@ -38,9 +39,6 @@ def _install_astrbot_stubs() -> None:
 
     components.Image = Image
 
-    api = types.ModuleType("astrbot.api")
-    api.__path__ = []
-    api.logger = logging.getLogger("astrbot-test")
     event = types.ModuleType("astrbot.api.event")
 
     class PermissionType:
@@ -73,16 +71,15 @@ def _install_astrbot_stubs() -> None:
     star.StarTools = StarTools
     star.register = _decorator
 
-    modules = {
-        "astrbot": astrbot,
-        "astrbot.core": core,
-        "astrbot.core.message": message,
-        "astrbot.core.message.components": components,
-        "astrbot.api": api,
-        "astrbot.api.event": event,
-        "astrbot.api.star": star,
-    }
-    sys.modules.update(modules)
+    sys.modules.update(
+        {
+            "astrbot": astrbot,
+            "astrbot.api": api,
+            "astrbot.api.message_components": components,
+            "astrbot.api.event": event,
+            "astrbot.api.star": star,
+        }
+    )
 
 
 def _install_project_dependency_stubs() -> None:
@@ -94,67 +91,36 @@ def _install_project_dependency_stubs() -> None:
     server_info = types.ModuleType(f"{PACKAGE_NAME}.script.get_server_info")
     server_info.get_server_status = _async_noop
 
-    image = types.ModuleType(f"{PACKAGE_NAME}.script.get_img")
-    image.generate_server_info_image = _async_noop
-
     chart = types.ModuleType(f"{PACKAGE_NAME}.script.bar_chart")
-    chart.generate_bar_chart_image = lambda *_args, **_kwargs: ""
+    chart.generate_bar_chart_image = lambda *_args, **_kwargs: "image"
 
-    json_operate = types.ModuleType(f"{PACKAGE_NAME}.script.json_operate")
-    for name in (
-        "read_json",
-        "add_data",
-        "del_data",
-        "update_data",
-        "get_all_servers",
-        "get_server_info",
-        "update_server_status",
-        "auto_cleanup_servers",
-        "append_trend_point",
-        "get_trend_history",
-        "get_all_trend_histories",
-    ):
-        setattr(json_operate, name, _async_noop)
-
-    def get_server_by_name(data, name):
-        for server_id, server in data.get("servers", {}).items():
-            if server.get("name") == name:
-                return server_id, server
-        return None
-
-    json_operate.get_server_by_name = get_server_by_name
-
-    modules = {
-        PACKAGE_NAME: package,
-        f"{PACKAGE_NAME}.script": script_package,
-        f"{PACKAGE_NAME}.script.get_server_info": server_info,
-        f"{PACKAGE_NAME}.script.get_img": image,
-        f"{PACKAGE_NAME}.script.bar_chart": chart,
-        f"{PACKAGE_NAME}.script.json_operate": json_operate,
-    }
-    sys.modules.update(modules)
+    sys.modules.update(
+        {
+            PACKAGE_NAME: package,
+            f"{PACKAGE_NAME}.script": script_package,
+            f"{PACKAGE_NAME}.script.get_server_info": server_info,
+            f"{PACKAGE_NAME}.script.bar_chart": chart,
+        }
+    )
 
 
 def _load_main_module():
     module_name = f"{PACKAGE_NAME}.main"
-    stub_names = (
+    managed_names = (
         "astrbot",
-        "astrbot.core",
-        "astrbot.core.message",
-        "astrbot.core.message.components",
         "astrbot.api",
+        "astrbot.api.message_components",
         "astrbot.api.event",
         "astrbot.api.star",
         PACKAGE_NAME,
         f"{PACKAGE_NAME}.script",
         f"{PACKAGE_NAME}.script.get_server_info",
-        f"{PACKAGE_NAME}.script.get_img",
         f"{PACKAGE_NAME}.script.bar_chart",
-        f"{PACKAGE_NAME}.script.json_operate",
+        f"{PACKAGE_NAME}.script.database",
         module_name,
     )
     missing = object()
-    previous_modules = {name: sys.modules.get(name, missing) for name in stub_names}
+    previous = {name: sys.modules.get(name, missing) for name in managed_names}
 
     try:
         _install_astrbot_stubs()
@@ -167,11 +133,11 @@ def _load_main_module():
         spec.loader.exec_module(module)
         return module
     finally:
-        for name, previous in previous_modules.items():
-            if previous is missing:
+        for name, old_value in previous.items():
+            if old_value is missing:
                 sys.modules.pop(name, None)
             else:
-                sys.modules[name] = previous
+                sys.modules[name] = old_value
 
 
 MAIN = _load_main_module()
@@ -184,140 +150,269 @@ class FakeEvent:
     def plain_result(self, text):
         return text
 
+    def chain_result(self, chain):
+        return chain
+
 
 async def collect_results(generator):
     return [result async for result in generator]
+
+
+def make_database_mock():
+    return types.SimpleNamespace(
+        get_all_servers=AsyncMock(return_value={}),
+        get_all_server_targets=AsyncMock(return_value=[]),
+        get_server=AsyncMock(return_value=None),
+        find_server_by_host=AsyncMock(return_value=None),
+        add_server=AsyncMock(return_value=None),
+        delete_server=AsyncMock(return_value=None),
+        update_server=AsyncMock(return_value=None),
+        record_poll_results=AsyncMock(),
+        cleanup_stale_servers=AsyncMock(return_value=[]),
+        compact=AsyncMock(),
+        get_trend_points=AsyncMock(return_value=[]),
+        close=AsyncMock(),
+    )
 
 
 class McCommandTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.plugin = MAIN.MyPlugin.__new__(MAIN.MyPlugin)
         self.plugin.context = None
-        self.plugin.get_json_path = AsyncMock(return_value=Path("/tmp/group.json"))
+        self.plugin._database = make_database_mock()
+        self.plugin._trend_task = None
+        self.plugin._sampling_lock = None
+        self.plugin._query_semaphore = None
+        self.plugin._last_compaction_hour = None
         self.event = FakeEvent()
 
     async def test_all_servers_return_one_sorted_text_message_without_player_names(self):
-        data = {
-            "servers": {
-                "9": {"id": 9, "name": "九号服", "host": "nine.example.com"},
-                "2": {"id": 2, "name": "二号服", "host": "two.example.com"},
-            }
+        servers = {
+            "2": {"id": 2, "name": "二号服", "host": "two.example.com"},
+            "9": {"id": 9, "name": "九号服", "host": "nine.example.com"},
         }
+        self.plugin.database.get_all_servers.return_value = servers
 
-        async def query_status(*, host, server_id, json_path):
-            self.assertEqual(json_path, "/tmp/group.json")
+        async def query_status(*, host, server_id, scope_id):
+            self.assertEqual(scope_id, "10001")
             if host == "two.example.com":
                 return {"plays_online": 3, "players_list": ["Alice"]}
             return None
 
         self.plugin._query_and_record_server = AsyncMock(side_effect=query_status)
-        cleanup = AsyncMock(return_value=[])
-        with (
-            patch.object(MAIN, "read_json", AsyncMock(return_value=data)),
-            patch.object(MAIN, "auto_cleanup_servers", cleanup),
-        ):
-            results = await collect_results(self.plugin.mcgetter(self.event))
+
+        results = await collect_results(self.plugin.mcgetter(self.event))
 
         self.assertEqual(results, ["二号服：3 人在线\n九号服：无法连接"])
         self.assertEqual(
             self.plugin._query_and_record_server.await_args_list,
             [
-                call(host="two.example.com", server_id="2", json_path="/tmp/group.json"),
-                call(host="nine.example.com", server_id="9", json_path="/tmp/group.json"),
+                call(host="two.example.com", server_id="2", scope_id="10001"),
+                call(host="nine.example.com", server_id="9", scope_id="10001"),
             ],
         )
-        cleanup.assert_awaited_once_with("/tmp/group.json")
+        self.plugin.database.cleanup_stale_servers.assert_awaited_once_with("10001")
 
     async def test_single_server_by_id_includes_player_names_and_skips_cleanup(self):
-        data = {
-            "servers": {
-                "2": {"id": 2, "name": "二号服", "host": "two.example.com"},
-                "9": {"id": 9, "name": "九号服", "host": "nine.example.com"},
-            }
-        }
+        selected = {"id": 9, "name": "九号服", "host": "nine.example.com"}
+        self.plugin.database.get_all_servers.return_value = {"9": selected}
+        self.plugin.database.get_server.return_value = selected
         self.plugin._query_and_record_server = AsyncMock(
             return_value={"plays_online": 2, "players_list": ["Alice", "Bob"]}
         )
-        cleanup = AsyncMock(return_value=[])
-        with (
-            patch.object(MAIN, "read_json", AsyncMock(return_value=data)),
-            patch.object(MAIN, "auto_cleanup_servers", cleanup),
-        ):
-            results = await collect_results(self.plugin.mcgetter(self.event, "9"))
+
+        results = await collect_results(self.plugin.mcgetter(self.event, "9"))
 
         self.assertEqual(results, ["九号服：2 人在线\n在线玩家：Alice、Bob"])
         self.plugin._query_and_record_server.assert_awaited_once_with(
             host="nine.example.com",
             server_id="9",
-            json_path="/tmp/group.json",
+            scope_id="10001",
         )
-        cleanup.assert_not_awaited()
+        self.plugin.database.cleanup_stale_servers.assert_not_awaited()
 
     async def test_single_server_reports_hidden_player_list(self):
-        data = {
-            "servers": {
-                "9": {"id": 9, "name": "九号服", "host": "nine.example.com"},
-            }
-        }
+        selected = {"id": 9, "name": "九号服", "host": "nine.example.com"}
+        self.plugin.database.get_all_servers.return_value = {"9": selected}
+        self.plugin.database.get_server.return_value = selected
         self.plugin._query_and_record_server = AsyncMock(
             return_value={"plays_online": 4, "players_list": []}
         )
-        with patch.object(MAIN, "read_json", AsyncMock(return_value=data)):
-            results = await collect_results(self.plugin.mcgetter(self.event, "九号服"))
+
+        results = await collect_results(self.plugin.mcgetter(self.event, "九号服"))
 
         self.assertEqual(results, ["九号服：4 人在线\n在线玩家：服务器未提供玩家名单"])
 
     async def test_unknown_server_returns_clear_message_without_query(self):
-        data = {
-            "servers": {
-                "2": {"id": 2, "name": "二号服", "host": "two.example.com"},
-            }
+        self.plugin.database.get_all_servers.return_value = {
+            "2": {"id": 2, "name": "二号服", "host": "two.example.com"}
         }
         self.plugin._query_and_record_server = AsyncMock()
-        with patch.object(MAIN, "read_json", AsyncMock(return_value=data)):
-            results = await collect_results(self.plugin.mcgetter(self.event, "9"))
+
+        results = await collect_results(self.plugin.mcgetter(self.event, "9"))
 
         self.assertEqual(results, ["没有找到服务器 9"])
         self.plugin._query_and_record_server.assert_not_awaited()
 
     async def test_query_helper_records_success_and_trend(self):
         status = {"plays_online": 5, "players_list": ["Alice"]}
-        update = AsyncMock(return_value=True)
-        append = AsyncMock(return_value=True)
         with (
             patch.object(MAIN, "get_server_status", AsyncMock(return_value=status)),
-            patch.object(MAIN, "update_server_status", update),
-            patch.object(MAIN, "append_trend_point", append),
+            patch.object(MAIN.time, "time", return_value=120),
         ):
             result = await self.plugin._query_and_record_server(
                 "nine.example.com",
                 "9",
-                "/tmp/group.json",
+                "10001",
             )
 
         self.assertIs(result, status)
-        update.assert_awaited_once_with("/tmp/group.json", "9", True)
-        self.assertEqual(append.await_count, 1)
-        self.assertEqual(append.await_args.args[0:2], ("/tmp/group.json", "9"))
-        self.assertEqual(append.await_args.args[3], 5)
+        self.plugin.database.record_poll_results.assert_awaited_once_with(
+            [("10001", "9", 5)],
+            timestamp=120,
+        )
 
-    async def test_query_helper_records_failure_without_trend(self):
-        update = AsyncMock(return_value=True)
-        append = AsyncMock(return_value=True)
+    async def test_query_helper_records_failure_without_zero_point(self):
         with (
             patch.object(MAIN, "get_server_status", AsyncMock(return_value=None)),
-            patch.object(MAIN, "update_server_status", update),
-            patch.object(MAIN, "append_trend_point", append),
+            patch.object(MAIN.time, "time", return_value=180),
         ):
             result = await self.plugin._query_and_record_server(
                 "offline.example.com",
                 "9",
-                "/tmp/group.json",
+                "10001",
             )
 
         self.assertIsNone(result)
-        update.assert_awaited_once_with("/tmp/group.json", "9", False)
-        append.assert_not_awaited()
+        self.plugin.database.record_poll_results.assert_awaited_once_with(
+            [("10001", "9", None)],
+            timestamp=180,
+        )
+
+
+class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.plugin = MAIN.MyPlugin.__new__(MAIN.MyPlugin)
+        self.plugin.context = None
+        self.plugin._database = make_database_mock()
+        self.plugin._trend_task = None
+        self.plugin._sampling_lock = None
+        self.plugin._query_semaphore = None
+        self.plugin._last_compaction_hour = None
+
+    def test_minute_alignment(self):
+        self.assertEqual(self.plugin._seconds_until_next_minute(120.0), 60.0)
+        self.assertAlmostEqual(self.plugin._seconds_until_next_minute(121.25), 58.75)
+        self.assertAlmostEqual(self.plugin._seconds_until_next_minute(179.9), 0.1)
+
+    async def test_sampling_deduplicates_hosts_across_scopes(self):
+        self.plugin.database.get_all_server_targets.return_value = [
+            {"scope_id": "100", "id": 1, "host": "same.example.com"},
+            {"scope_id": "200", "id": 8, "host": "same.example.com"},
+            {"scope_id": "100", "id": 2, "host": "other.example.com"},
+        ]
+
+        async def query(host):
+            return {"plays_online": 7 if host.startswith("same") else 3}
+
+        self.plugin._query_server_status = AsyncMock(side_effect=query)
+        with patch.object(MAIN.time, "time", return_value=600):
+            completed = await self.plugin._sample_all_servers()
+
+        self.assertTrue(completed)
+        self.assertEqual(self.plugin._query_server_status.await_count, 2)
+        self.plugin.database.record_poll_results.assert_awaited_once_with(
+            [("100", 1, 7), ("200", 8, 7), ("100", 2, 3)],
+            timestamp=600,
+        )
+
+    async def test_query_concurrency_is_limited_to_eight(self):
+        active = 0
+        maximum = 0
+
+        async def query(_host):
+            nonlocal active, maximum
+            active += 1
+            maximum = max(maximum, active)
+            await asyncio.sleep(0.01)
+            active -= 1
+            return {"plays_online": 1}
+
+        with patch.object(MAIN, "get_server_status", side_effect=query):
+            await asyncio.gather(
+                *(self.plugin._query_server_status(f"host-{index}") for index in range(20))
+            )
+
+        self.assertEqual(maximum, MAIN.MAX_QUERY_CONCURRENCY)
+
+    async def test_query_timeout_becomes_failed_sample(self):
+        async def never_finishes(_host):
+            await asyncio.sleep(10)
+
+        with (
+            patch.object(MAIN, "QUERY_TIMEOUT_SECONDS", 0.01),
+            patch.object(MAIN, "get_server_status", side_effect=never_finishes),
+        ):
+            result = await self.plugin._query_server_status("slow.example.com")
+
+        self.assertIsNone(result)
+
+    async def test_overlapping_sampling_round_is_skipped(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def targets():
+            entered.set()
+            await release.wait()
+            return []
+
+        self.plugin.database.get_all_server_targets.side_effect = targets
+        first = asyncio.create_task(self.plugin._sample_all_servers())
+        await entered.wait()
+        second = await self.plugin._sample_all_servers()
+        release.set()
+        self.assertTrue(await first)
+        self.assertFalse(second)
+        self.assertEqual(self.plugin.database.get_all_server_targets.await_count, 1)
+
+    async def test_sampling_loop_samples_immediately_and_compacts_once_per_hour(self):
+        self.plugin._sample_all_servers = AsyncMock(return_value=True)
+        sleep = AsyncMock(side_effect=asyncio.CancelledError)
+        with (
+            patch.object(MAIN.time, "time", return_value=7200),
+            patch.object(MAIN.asyncio, "sleep", sleep),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.plugin._sampling_loop()
+
+        self.plugin._sample_all_servers.assert_awaited_once_with()
+        self.plugin.database.compact.assert_awaited_once_with(now=7200)
+        sleep.assert_awaited_once_with(60.0)
+
+    async def test_initialize_starts_task_and_terminate_closes_database(self):
+        database = make_database_mock()
+        started = asyncio.Event()
+
+        async def loop():
+            started.set()
+            await asyncio.Event().wait()
+
+        plugin = MAIN.MyPlugin(None)
+        plugin._sampling_loop = loop
+        with patch.object(
+            MAIN.McDatabase,
+            "open_or_migrate",
+            AsyncMock(return_value=database),
+        ) as open_database:
+            await plugin.initialize()
+            await asyncio.wait_for(started.wait(), timeout=1)
+            self.assertIsNotNone(plugin._trend_task)
+            await plugin.terminate()
+
+        open_database.assert_awaited_once_with(Path("/tmp/plugin-data"))
+        database.close.assert_awaited_once_with()
+        self.assertIsNone(plugin._trend_task)
+        self.assertIsNone(plugin._database)
 
 
 if __name__ == "__main__":
