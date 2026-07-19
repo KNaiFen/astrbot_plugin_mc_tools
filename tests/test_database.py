@@ -13,6 +13,7 @@ from script.database import (
     LegacyMigrationError,
     MAX_SERVERS_PER_SCOPE,
     McDatabase,
+    ONE_MINUTE,
     SCHEMA_VERSION,
     SIXTY_MINUTES,
     TEN_MINUTES,
@@ -107,7 +108,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         points = await database.get_trend_points("100", server["id"], bucket, bucket + 600)
         self.assertEqual(len(points), 1)
         self.assertEqual(points[0].count, 10)
-        self.assertEqual(points[0].resolution_minutes, TEN_MINUTES)
+        self.assertEqual(points[0].resolution_minutes, ONE_MINUTE)
         self.assertEqual(points[0].sample_count, 10)
 
     async def test_legacy_group_scope_migrates_atomically_and_only_once(self):
@@ -259,9 +260,9 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         samples = [
             ("100", server_id, recent, 2),
             ("100", server_id, two_days_old, 3),
-            ("100", server_id, two_days_old + 600, 9),
+            ("100", server_id, two_days_old + 60, 9),
             ("100", server_id, eight_days_old, 4),
-            ("100", server_id, eight_days_old + 1800, 7),
+            ("100", server_id, eight_days_old + 600, 7),
             ("100", server_id, forty_days_old, 5),
         ]
         await database.record_samples(samples)
@@ -274,16 +275,15 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             now,
         )
         by_resolution = {
+            ONE_MINUTE: [point for point in points if point.resolution_minutes == ONE_MINUTE],
             TEN_MINUTES: [point for point in points if point.resolution_minutes == TEN_MINUTES],
             THIRTY_MINUTES: [point for point in points if point.resolution_minutes == THIRTY_MINUTES],
             SIXTY_MINUTES: [point for point in points if point.resolution_minutes == SIXTY_MINUTES],
         }
-        self.assertEqual([point.count for point in by_resolution[TEN_MINUTES]], [2])
-        self.assertEqual([point.count for point in by_resolution[THIRTY_MINUTES]], [9])
-        self.assertEqual(
-            sorted(point.count for point in by_resolution[SIXTY_MINUTES]),
-            [5, 7],
-        )
+        self.assertEqual([point.count for point in by_resolution[ONE_MINUTE]], [2])
+        self.assertEqual([point.count for point in by_resolution[TEN_MINUTES]], [9])
+        self.assertEqual([point.count for point in by_resolution[THIRTY_MINUTES]], [7])
+        self.assertEqual([point.count for point in by_resolution[SIXTY_MINUTES]], [5])
 
         snapshot = points
         await database.compact(now=now)
@@ -306,6 +306,74 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(permanent), 1)
         self.assertEqual(permanent[0].resolution_minutes, SIXTY_MINUTES)
+
+    async def test_schema_v3_upgrade_preserves_points_and_allows_mixed_resolution(self):
+        database = await self.open_database()
+        server = await database.add_server("100", "主服", "main.example.com")
+
+        async with database._transaction() as connection:
+            await connection.execute("DROP INDEX idx_trend_rollup")
+            await connection.execute(
+                "ALTER TABLE trend_points RENAME TO trend_points_v4_backup"
+            )
+            await connection.execute(
+                """
+                CREATE TABLE trend_points (
+                    scope_id TEXT NOT NULL,
+                    server_id INTEGER NOT NULL,
+                    bucket_start INTEGER NOT NULL,
+                    bucket_minutes INTEGER NOT NULL
+                        CHECK (bucket_minutes IN (10, 30, 60)),
+                    max_online INTEGER NOT NULL CHECK (max_online >= 0),
+                    sample_count INTEGER NOT NULL DEFAULT 1 CHECK (sample_count > 0),
+                    PRIMARY KEY (scope_id, server_id, bucket_start),
+                    FOREIGN KEY (scope_id, server_id)
+                        REFERENCES servers(scope_id, server_id) ON DELETE CASCADE
+                ) WITHOUT ROWID
+                """
+            )
+            await connection.execute(
+                """
+                INSERT INTO trend_points(
+                    scope_id, server_id, bucket_start, bucket_minutes,
+                    max_online, sample_count
+                ) VALUES('100', ?, 12000, 10, 7, 3)
+                """,
+                (server["id"],),
+            )
+            await connection.execute("DROP TABLE trend_points_v4_backup")
+            await connection.execute("PRAGMA user_version = 3")
+            await connection.execute(
+                "UPDATE meta SET value = '3' WHERE key = 'schema_version'"
+            )
+
+        await database.close()
+        upgraded = McDatabase(self.data_dir / DATABASE_FILENAME)
+        await upgraded.initialize()
+        self.database = upgraded
+
+        await upgraded.record_sample("100", server["id"], 12_000, 9)
+        points = await upgraded.get_trend_points("100", server["id"], 12_000, 12_600)
+        self.assertEqual(
+            {
+                (point.resolution_minutes, point.count, point.sample_count)
+                for point in points
+            },
+            {(ONE_MINUTE, 9, 1), (TEN_MINUTES, 7, 3)},
+        )
+
+        cursor = await upgraded.connection.execute("PRAGMA table_info('trend_points')")
+        primary_key = [
+            row["name"]
+            for row in sorted(
+                (row for row in await cursor.fetchall() if int(row["pk"]) > 0),
+                key=lambda row: int(row["pk"]),
+            )
+        ]
+        self.assertEqual(
+            primary_key,
+            ["scope_id", "server_id", "bucket_start", "bucket_minutes"],
+        )
 
     async def test_schema_v1_upgrades_indexes_without_losing_data(self):
         database = await self.open_database()
@@ -425,7 +493,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 "9": {
                     "history": [
                         {"ts": now - 3000, "count": 3},
-                        {"ts": now - 2940, "count": 8},
+                        {"ts": now - 2990, "count": 8},
                     ]
                 }
             },
@@ -468,7 +536,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         points = await database.get_trend_points("100", 9, now - 4000, now)
         self.assertEqual(len(points), 1)
         self.assertEqual(points[0].count, 8)
-        self.assertEqual(points[0].resolution_minutes, TEN_MINUTES)
+        self.assertEqual(points[0].resolution_minutes, ONE_MINUTE)
 
         old_points = await database.get_trend_points(
             "300",
@@ -476,7 +544,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             now - 3 * DAY_SECONDS,
             now,
         )
-        self.assertEqual(old_points[0].resolution_minutes, THIRTY_MINUTES)
+        self.assertEqual(old_points[0].resolution_minutes, TEN_MINUTES)
         self.assertIsNotNone(await database.get_meta("legacy_imported_at"))
 
         added = await database.add_server("100", "十二号服", "twelve.example.com")

@@ -19,13 +19,15 @@ import aiosqlite
 logger = logging.getLogger("astrbot")
 
 DATABASE_FILENAME = "mcgetter.sqlite3"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 MAX_SERVERS_PER_SCOPE = 50
+ONE_MINUTE = 1
 TEN_MINUTES = 10
 THIRTY_MINUTES = 30
 SIXTY_MINUTES = 60
 DAY_SECONDS = 24 * 60 * 60
 WEEK_SECONDS = 7 * DAY_SECONDS
+MONTH_SECONDS = 30 * DAY_SECONDS
 AUTO_CLEANUP_DAYS = 10
 
 _BACKUP_MARKERS = (".invalid-", ".empty-", ".corrupt-")
@@ -33,6 +35,20 @@ _OPEN_LOCKS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop,
     dict[str, asyncio.Lock],
 ] = weakref.WeakKeyDictionary()
+
+_TREND_POINTS_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS trend_points (
+        scope_id TEXT NOT NULL,
+        server_id INTEGER NOT NULL,
+        bucket_start INTEGER NOT NULL,
+        bucket_minutes INTEGER NOT NULL CHECK (bucket_minutes IN (1, 10, 30, 60)),
+        max_online INTEGER NOT NULL CHECK (max_online >= 0),
+        sample_count INTEGER NOT NULL DEFAULT 1 CHECK (sample_count > 0),
+        PRIMARY KEY (scope_id, server_id, bucket_start, bucket_minutes),
+        FOREIGN KEY (scope_id, server_id)
+            REFERENCES servers(scope_id, server_id) ON DELETE CASCADE
+    ) WITHOUT ROWID
+"""
 
 _CORE_SCHEMA_STATEMENTS = (
     """
@@ -63,19 +79,7 @@ _CORE_SCHEMA_STATEMENTS = (
         FOREIGN KEY (scope_id) REFERENCES scopes(scope_id) ON DELETE CASCADE
     ) WITHOUT ROWID
     """,
-    """
-    CREATE TABLE IF NOT EXISTS trend_points (
-        scope_id TEXT NOT NULL,
-        server_id INTEGER NOT NULL,
-        bucket_start INTEGER NOT NULL,
-        bucket_minutes INTEGER NOT NULL CHECK (bucket_minutes IN (10, 30, 60)),
-        max_online INTEGER NOT NULL CHECK (max_online >= 0),
-        sample_count INTEGER NOT NULL DEFAULT 1 CHECK (sample_count > 0),
-        PRIMARY KEY (scope_id, server_id, bucket_start),
-        FOREIGN KEY (scope_id, server_id)
-            REFERENCES servers(scope_id, server_id) ON DELETE CASCADE
-    ) WITHOUT ROWID
-    """,
+    _TREND_POINTS_SCHEMA,
 )
 
 _SCHEMA_INDEX_STATEMENTS = (
@@ -110,8 +114,10 @@ def bucket_start(timestamp: int, minutes: int) -> int:
 def resolution_for_timestamp(timestamp: int, now: int) -> int:
     age = max(0, now - timestamp)
     if age < DAY_SECONDS:
-        return TEN_MINUTES
+        return ONE_MINUTE
     if age < WEEK_SECONDS:
+        return TEN_MINUTES
+    if age < MONTH_SECONDS:
         return THIRTY_MINUTES
     return SIXTY_MINUTES
 
@@ -508,6 +514,43 @@ class McDatabase:
                     await connection.execute(
                         "DROP INDEX IF EXISTS idx_servers_scope_host"
                     )
+                if current_version < 4:
+                    cursor = await connection.execute(
+                        "PRAGMA table_info('trend_points')"
+                    )
+                    table_info = await cursor.fetchall()
+                    primary_key = [
+                        row["name"]
+                        for row in sorted(
+                            (row for row in table_info if int(row["pk"]) > 0),
+                            key=lambda row: int(row["pk"]),
+                        )
+                    ]
+                    if primary_key != [
+                        "scope_id",
+                        "server_id",
+                        "bucket_start",
+                        "bucket_minutes",
+                    ]:
+                        await connection.execute(
+                            "DROP INDEX IF EXISTS idx_trend_rollup"
+                        )
+                        await connection.execute(
+                            "ALTER TABLE trend_points RENAME TO trend_points_legacy"
+                        )
+                        await connection.execute(_TREND_POINTS_SCHEMA)
+                        await connection.execute(
+                            """
+                            INSERT INTO trend_points(
+                                scope_id, server_id, bucket_start, bucket_minutes,
+                                max_online, sample_count
+                            )
+                            SELECT scope_id, server_id, bucket_start, bucket_minutes,
+                                   max_online, sample_count
+                            FROM trend_points_legacy
+                            """
+                        )
+                        await connection.execute("DROP TABLE trend_points_legacy")
                 for statement in _SCHEMA_INDEX_STATEMENTS:
                     await connection.execute(statement)
                 await connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -910,7 +953,7 @@ class McDatabase:
         server_id: int,
         timestamp: int,
         count: int,
-        resolution_minutes: int = TEN_MINUTES,
+        resolution_minutes: int = ONE_MINUTE,
         sample_count: int = 1,
     ) -> None:
         start = bucket_start(timestamp, resolution_minutes)
@@ -920,8 +963,9 @@ class McDatabase:
                 scope_id, server_id, bucket_start, bucket_minutes,
                 max_online, sample_count
             ) VALUES(?, ?, ?, ?, ?, ?)
-            ON CONFLICT(scope_id, server_id, bucket_start) DO UPDATE SET
-                bucket_minutes = excluded.bucket_minutes,
+            ON CONFLICT(
+                scope_id, server_id, bucket_start, bucket_minutes
+            ) DO UPDATE SET
                 max_online = MAX(trend_points.max_online, excluded.max_online),
                 sample_count = trend_points.sample_count + excluded.sample_count
             """,
@@ -971,7 +1015,7 @@ class McDatabase:
         *,
         timestamp: int | None = None,
     ) -> None:
-        """批量记录查询状态；成功结果同时写入当前 10 分钟趋势桶。"""
+        """批量记录查询状态；成功结果同时写入当前 1 分钟趋势桶。"""
         recorded_at = int(timestamp if timestamp is not None else time.time())
         async with self._transaction() as connection:
             for scope_id, server_id, online_count in results:
@@ -1063,18 +1107,25 @@ class McDatabase:
 
     async def compact(self, *, now: int | None = None) -> None:
         timestamp = int(now if now is not None else time.time())
-        thirty_cutoff = bucket_start(timestamp - DAY_SECONDS, THIRTY_MINUTES)
-        sixty_cutoff = bucket_start(timestamp - WEEK_SECONDS, SIXTY_MINUTES)
+        ten_cutoff = bucket_start(timestamp - DAY_SECONDS, TEN_MINUTES)
+        thirty_cutoff = bucket_start(timestamp - WEEK_SECONDS, THIRTY_MINUTES)
+        sixty_cutoff = bucket_start(timestamp - MONTH_SECONDS, SIXTY_MINUTES)
         async with self._transaction() as connection:
             await self._rollup(
                 connection,
-                source_minutes=(TEN_MINUTES,),
+                source_minutes=(ONE_MINUTE,),
+                target_minutes=TEN_MINUTES,
+                before=ten_cutoff,
+            )
+            await self._rollup(
+                connection,
+                source_minutes=(ONE_MINUTE, TEN_MINUTES),
                 target_minutes=THIRTY_MINUTES,
                 before=thirty_cutoff,
             )
             await self._rollup(
                 connection,
-                source_minutes=(TEN_MINUTES, THIRTY_MINUTES),
+                source_minutes=(ONE_MINUTE, TEN_MINUTES, THIRTY_MINUTES),
                 target_minutes=SIXTY_MINUTES,
                 before=sixty_cutoff,
             )
