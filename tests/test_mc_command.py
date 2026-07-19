@@ -1,5 +1,6 @@
 import asyncio
 import importlib.util
+import inspect
 import logging
 import sys
 import types
@@ -204,7 +205,10 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
 
         results = await collect_results(self.plugin.mcgetter(self.event))
 
-        self.assertEqual(results, ["二号服：3 人在线\n九号服：无法连接"])
+        self.assertEqual(
+            results,
+            ["ID: 2 二号服：3 人在线\nID: 9 九号服：无法连接"],
+        )
         self.assertEqual(
             self.plugin._query_and_record_server.await_args_list,
             [
@@ -224,7 +228,7 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
 
         results = await collect_results(self.plugin.mcgetter(self.event, "9"))
 
-        self.assertEqual(results, ["九号服：2 人在线\n在线玩家：Alice、Bob"])
+        self.assertEqual(results, ["ID: 9 九号服：2 人在线\n在线玩家：Alice、Bob"])
         self.plugin._query_and_record_server.assert_awaited_once_with(
             host="nine.example.com",
             server_id="9",
@@ -242,7 +246,10 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
 
         results = await collect_results(self.plugin.mcgetter(self.event, "九号服"))
 
-        self.assertEqual(results, ["九号服：4 人在线\n在线玩家：服务器未提供玩家名单"])
+        self.assertEqual(
+            results,
+            ["ID: 9 九号服：4 人在线\n在线玩家：服务器未提供玩家名单"],
+        )
 
     async def test_unknown_server_returns_clear_message_without_query(self):
         self.plugin.database.get_all_servers.return_value = {
@@ -332,6 +339,62 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
             end_time=100_000,
             range_label="24 小时",
         )
+
+    async def test_numeric_argument_selects_server_when_id_exists(self):
+        server = {"id": 14, "name": "十四号服", "host": "14.example.com"}
+        self.plugin.database.get_all_servers.return_value = {"14": server}
+        self.plugin.database.get_server.return_value = server
+        self.plugin.database.get_trend_points.return_value = [
+            types.SimpleNamespace(timestamp=99_000, count=5)
+        ]
+
+        with (
+            patch.object(MAIN.time, "time", return_value=100_000),
+            patch.object(MAIN, "generate_trend_chart_image", return_value="chart"),
+        ):
+            results = await collect_results(self.plugin.mcdata(self.event, "14"))
+
+        self.assertEqual(results, [["chart"]])
+        self.plugin.database.get_server.assert_awaited_once_with("10001", "14")
+
+    async def test_numeric_argument_is_all_server_hours_when_id_is_absent(self):
+        async def trend_points(_scope, server_id, _start, _end):
+            return [types.SimpleNamespace(timestamp=99_000, count=server_id)]
+
+        self.plugin.database.get_trend_points.side_effect = trend_points
+        with (
+            patch.object(MAIN.time, "time", return_value=100_000),
+            patch.object(
+                MAIN,
+                "generate_trend_chart_image",
+                side_effect=["chart-2", "chart-9"],
+            ) as render,
+        ):
+            results = await collect_results(self.plugin.mcdata(self.event, "14"))
+
+        self.assertEqual(results, [["chart-2"], ["chart-9"]])
+        self.plugin.database.get_server.assert_not_awaited()
+        self.assertEqual(render.call_count, 2)
+        for render_call in render.call_args_list:
+            self.assertEqual(render_call.kwargs["start_time"], 49_600)
+            self.assertEqual(render_call.kwargs["end_time"], 100_000)
+            self.assertEqual(render_call.kwargs["range_label"], "14 小时")
+
+    async def test_all_server_render_failure_does_not_hide_other_images(self):
+        self.plugin.database.get_trend_points.return_value = [
+            types.SimpleNamespace(timestamp=99_000, count=4)
+        ]
+        with (
+            patch.object(MAIN.time, "time", return_value=100_000),
+            patch.object(
+                MAIN,
+                "generate_trend_chart_image",
+                side_effect=[RuntimeError("broken"), "chart-9"],
+            ),
+        ):
+            results = await collect_results(self.plugin.mcdata(self.event))
+
+        self.assertEqual(results, [["chart-9"]])
 
     async def test_history_does_not_require_server_to_be_currently_online(self):
         selected = self.servers["9"]
@@ -489,6 +552,22 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         database.close.assert_awaited_once_with()
         self.assertIsNone(plugin._trend_task)
         self.assertIsNone(plugin._database)
+
+
+class AstrBotCommandContractTests(unittest.TestCase):
+    def test_required_command_parameters_keep_runtime_types(self):
+        required_parameters = {
+            "mcadd": ("name", "host"),
+            "mcdel": ("identifier",),
+            "mcget": ("identifier",),
+            "mcup": ("identifier",),
+        }
+
+        for method_name, parameter_names in required_parameters.items():
+            signature = inspect.signature(getattr(MAIN.MyPlugin, method_name))
+            for parameter_name in parameter_names:
+                with self.subTest(method=method_name, parameter=parameter_name):
+                    self.assertIs(signature.parameters[parameter_name].annotation, str)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import asyncio
 import re
 import time
@@ -279,10 +277,10 @@ class MyPlugin(Star):
 
                 if status:
                     status_lines.append(
-                        f"{server_name}：{self._online_count(status) or 0} 人在线"
+                        f"ID: {server_id} {server_name}：{self._online_count(status) or 0} 人在线"
                     )
                 else:
-                    status_lines.append(f"{server_name}：无法连接")
+                    status_lines.append(f"ID: {server_id} {server_name}：无法连接")
                 if single_server:
                     selected_status = status
 
@@ -521,7 +519,8 @@ class MyPlugin(Star):
             else:
                 selected_servers = list(servers.values())
 
-            images: List[Comp.Image] = []
+            rendered_count = 0
+            has_history = False
             for server in selected_servers:
                 points = await self.database.get_trend_points(
                     scope_id,
@@ -536,18 +535,35 @@ class MyPlugin(Star):
                 ]
                 if not history:
                     continue
-                image_base64 = await asyncio.to_thread(
-                    generate_trend_chart_image,
-                    history,
-                    server["name"],
-                    start_time=start_time,
-                    end_time=end_time,
-                    range_label=request.duration.label,
-                )
-                images.append(Comp.Image.fromBase64(image_base64))
+                has_history = True
+                try:
+                    image_base64 = await asyncio.to_thread(
+                        generate_trend_chart_image,
+                        history,
+                        server["name"],
+                        start_time=start_time,
+                        end_time=end_time,
+                        range_label=request.duration.label,
+                    )
+                except Exception as exc:
+                    logger.exception(
+                        "生成单服趋势图失败: scope=%s, server_id=%s, error=%s",
+                        scope_id,
+                        server["id"],
+                        exc,
+                    )
+                    if request.identifier:
+                        yield event.plain_result("生成该服务器趋势图失败，请稍后再试。")
+                        return
+                    continue
 
-            if images:
-                yield event.chain_result(images)
+                rendered_count += 1
+                yield event.chain_result([Comp.Image.fromBase64(image_base64)])
+
+            if rendered_count:
+                return
+            if has_history:
+                yield event.plain_result("趋势图生成失败，请稍后再试。")
             elif request.identifier:
                 yield event.plain_result("指定时段内暂无该服务器的趋势数据。")
             else:
