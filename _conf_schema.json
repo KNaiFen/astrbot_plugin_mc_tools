@@ -1,0 +1,35 @@
+{
+  "shared_group_sets": {
+    "type": "template_list",
+    "description": "主群与子群共享服务器配置",
+    "hint": "同一项中的子群只读使用主群的服务器和趋势数据；关系仅在同一个平台适配器实例内生效。",
+    "default": [],
+    "templates": {
+      "main_group": {
+        "name": "主群及其子群",
+        "hint": "主群负责增删改服务器，子群仅执行状态和趋势查询。",
+        "display_item": "main_group_id",
+        "hide_hint_in_list": true,
+        "items": {
+          "enabled": {
+            "type": "bool",
+            "description": "启用共享",
+            "default": true
+          },
+          "main_group_id": {
+            "type": "string",
+            "description": "主群 ID",
+            "hint": "填写负责管理服务器配置的群号。",
+            "default": ""
+          },
+          "child_group_ids": {
+            "type": "list",
+            "description": "子群 ID",
+            "hint": "添加需要只读共享主群服务器配置和趋势数据的群号。",
+            "default": []
+          }
+        }
+      }
+    }
+  }
+}

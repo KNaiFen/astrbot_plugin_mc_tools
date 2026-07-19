@@ -33,6 +33,11 @@ def _install_astrbot_stubs() -> None:
     api.__path__ = []
     api.logger = logging.getLogger("astrbot-test")
 
+    class AstrBotConfig(dict):
+        pass
+
+    api.AstrBotConfig = AstrBotConfig
+
     components = types.ModuleType("astrbot.api.message_components")
 
     class Image:
@@ -1166,6 +1171,23 @@ class ScopeIdentityTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AstrBotCommandContractTests(unittest.TestCase):
+    def test_constructor_accepts_astrbot_config_injection(self):
+        plugin = MAIN.MyPlugin(
+            None,
+            config={
+                "shared_group_sets": [
+                    {
+                        "__template_key": "main_group",
+                        "enabled": True,
+                        "main_group_id": "100",
+                        "child_group_ids": ["101"],
+                    }
+                ]
+            },
+        )
+
+        self.assertEqual(plugin._group_sharing.main_group_for("101"), "100")
+
     def test_required_command_parameters_keep_runtime_types(self):
         required_parameters = {
             "mcadd": ("name", "host"),

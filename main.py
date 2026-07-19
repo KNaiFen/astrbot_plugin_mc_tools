@@ -5,12 +5,13 @@ from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 import astrbot.api.message_components as Comp
-from astrbot.api import logger
+from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
 from astrbot.api.star import Context, Star, StarTools
 
 from .script.database import MAX_SERVERS_PER_SCOPE, McDatabase
 from .script.get_server_info import get_server_status
+from .script.group_sharing import GroupSharingResolver
 from .script.mcdata_args import RangeParseError, parse_mcdata_arguments
 from .script.server_address import ServerAddressError, parse_server_address
 from .script.server_match import (
@@ -68,8 +69,14 @@ HELP_INFO = """
 class MyPlugin(Star):
     """Minecraft 服务器状态和趋势查询插件。"""
 
-    def __init__(self, context: Context):
+    def __init__(
+        self,
+        context: Context,
+        config: AstrBotConfig | None = None,
+    ):
         super().__init__(context)
+        self.config = config
+        self._group_sharing = GroupSharingResolver.from_config(config)
         self._database: McDatabase | None = None
         self._trend_task: asyncio.Task[None] | None = None
         self._sampling_lock: asyncio.Lock | None = None
