@@ -91,15 +91,15 @@ def _install_project_dependency_stubs() -> None:
     server_info = types.ModuleType(f"{PACKAGE_NAME}.script.get_server_info")
     server_info.get_server_status = _async_noop
 
-    chart = types.ModuleType(f"{PACKAGE_NAME}.script.bar_chart")
-    chart.generate_bar_chart_image = lambda *_args, **_kwargs: "image"
+    chart = types.ModuleType(f"{PACKAGE_NAME}.script.trend_chart")
+    chart.generate_trend_chart_image = lambda *_args, **_kwargs: "image"
 
     sys.modules.update(
         {
             PACKAGE_NAME: package,
             f"{PACKAGE_NAME}.script": script_package,
             f"{PACKAGE_NAME}.script.get_server_info": server_info,
-            f"{PACKAGE_NAME}.script.bar_chart": chart,
+            f"{PACKAGE_NAME}.script.trend_chart": chart,
         }
     )
 
@@ -115,7 +115,8 @@ def _load_main_module():
         PACKAGE_NAME,
         f"{PACKAGE_NAME}.script",
         f"{PACKAGE_NAME}.script.get_server_info",
-        f"{PACKAGE_NAME}.script.bar_chart",
+        f"{PACKAGE_NAME}.script.mcdata_args",
+        f"{PACKAGE_NAME}.script.trend_chart",
         f"{PACKAGE_NAME}.script.database",
         module_name,
     )
@@ -288,6 +289,81 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
             [("10001", "9", None)],
             timestamp=180,
         )
+
+
+class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.plugin = MAIN.MyPlugin.__new__(MAIN.MyPlugin)
+        self.plugin.context = None
+        self.plugin._database = make_database_mock()
+        self.plugin._trend_task = None
+        self.plugin._sampling_lock = None
+        self.plugin._query_semaphore = None
+        self.plugin._last_compaction_hour = None
+        self.event = FakeEvent()
+        self.servers = {
+            "2": {"id": 2, "name": "二号服", "host": "two.example.com"},
+            "9": {"id": 9, "name": "九号服", "host": "nine.example.com"},
+        }
+        self.plugin.database.get_all_servers.return_value = self.servers
+
+    async def test_default_window_renders_only_servers_with_data(self):
+        async def trend_points(_scope, server_id, _start, _end):
+            if server_id == 9:
+                return [types.SimpleNamespace(timestamp=99_000, count=4)]
+            return []
+
+        self.plugin.database.get_trend_points.side_effect = trend_points
+        with (
+            patch.object(MAIN.time, "time", return_value=100_000),
+            patch.object(
+                MAIN,
+                "generate_trend_chart_image",
+                return_value="chart",
+            ) as render,
+        ):
+            results = await collect_results(self.plugin.mcdata(self.event))
+
+        self.assertEqual(results, [["chart"]])
+        render.assert_called_once_with(
+            [(99_000, 4)],
+            "九号服",
+            start_time=13_600,
+            end_time=100_000,
+            range_label="24 小时",
+        )
+
+    async def test_history_does_not_require_server_to_be_currently_online(self):
+        selected = self.servers["9"]
+        self.plugin.database.get_server.return_value = selected
+        self.plugin.database.get_trend_points.return_value = [
+            types.SimpleNamespace(timestamp=90_000, count=6)
+        ]
+        status_query = AsyncMock()
+        with (
+            patch.object(MAIN.time, "time", return_value=100_000),
+            patch.object(MAIN, "get_server_status", status_query),
+            patch.object(MAIN, "generate_trend_chart_image", return_value="chart"),
+        ):
+            results = await collect_results(
+                self.plugin.mcdata(self.event, "9", "7h")
+            )
+
+        self.assertEqual(results, [["chart"]])
+        status_query.assert_not_awaited()
+
+    async def test_selected_server_without_data_returns_clear_text(self):
+        self.plugin.database.get_server.return_value = self.servers["9"]
+
+        results = await collect_results(self.plugin.mcdata(self.event, "9", "7d"))
+
+        self.assertEqual(results, ["指定时段内暂无该服务器的趋势数据。"])
+
+    async def test_invalid_or_oversized_range_is_not_silently_clamped(self):
+        results = await collect_results(self.plugin.mcdata(self.event, "9", "366d"))
+
+        self.assertEqual(results, ["时间范围不能超过 365 天。"])
+        self.plugin.database.get_server.assert_not_awaited()
 
 
 class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):

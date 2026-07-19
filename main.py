@@ -12,9 +12,10 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
 from astrbot.api.star import Context, Star, StarTools, register
 
-from .script.bar_chart import generate_bar_chart_image
-from .script.database import McDatabase, TrendPoint
+from .script.database import McDatabase
 from .script.get_server_info import get_server_status
+from .script.mcdata_args import RangeParseError, parse_mcdata_arguments
+from .script.trend_chart import generate_trend_chart_image
 
 
 PLUGIN_DATA_NAME = "astrbot_mcgetter"
@@ -49,8 +50,9 @@ HELP_INFO = """
 /mccleanup
 --手动清理 10 天未查询成功的服务器
 
-/mcdata [服务器名称/ID] [小时数=24]
---输出当前群全部或指定服务器最近 N 小时的在线人数趋势图
+/mcdata [服务器名称/ID] [时间范围=24h]
+--时间范围支持小时 h、天 d；不写单位时默认为小时，最长 365 天
+--仅传时间范围时输出当前群所有有数据服务器的趋势图
 """
 
 
@@ -485,9 +487,9 @@ class MyPlugin(Star):
         self,
         event: AstrMessageEvent,
         identifier: Optional[str] = None,
-        hours: int = 24,
+        time_range: Optional[str] = None,
     ) -> Optional[MessageEventResult]:
-        """兼容旧参数的 SQLite 趋势查询；完整时间单位解析由曲线图阶段提供。"""
+        """输出全部或指定服务器在固定时间窗口内的在线人数趋势图。"""
         try:
             scope_id = self._scope_id(event)
             servers = await self.database.get_all_servers(scope_id)
@@ -495,26 +497,25 @@ class MyPlugin(Star):
                 yield event.plain_result("当前群无已配置服务器，请先使用 /mcadd 添加。")
                 return
 
-            if identifier is not None:
-                identifier = str(identifier)
-                if identifier.isdigit():
-                    maybe_server = await self.database.get_server(scope_id, identifier)
-                    if maybe_server is None:
-                        hours = int(identifier)
-                        identifier = None
-
             try:
-                normalized_hours = max(1, min(168, int(hours)))
-            except (TypeError, ValueError):
-                normalized_hours = 24
+                request = parse_mcdata_arguments(identifier, time_range, servers)
+            except RangeParseError as exc:
+                yield event.plain_result(str(exc))
+                return
+
             end_time = int(time.time())
-            start_time = end_time - normalized_hours * 3600
+            start_time = end_time - request.duration.seconds
 
             selected_servers: list[dict[str, Any]]
-            if identifier:
-                server = await self.database.get_server(scope_id, identifier)
+            if request.identifier:
+                server = await self.database.get_server(
+                    scope_id,
+                    request.identifier,
+                )
                 if server is None:
-                    yield event.plain_result(f"没有找到服务器 {identifier}")
+                    yield event.plain_result(
+                        f"没有找到服务器 {request.identifier}"
+                    )
                     return
                 selected_servers = [server]
             else:
@@ -528,34 +529,29 @@ class MyPlugin(Star):
                     start_time,
                     end_time,
                 )
-                history = self._points_in_window(points, start_time, end_time)
+                history = [
+                    (point.timestamp, point.count)
+                    for point in points
+                    if start_time <= point.timestamp <= end_time
+                ]
                 if not history:
                     continue
-                image_base64 = generate_bar_chart_image(
+                image_base64 = await asyncio.to_thread(
+                    generate_trend_chart_image,
                     history,
                     server["name"],
-                    hours=normalized_hours,
+                    start_time=start_time,
+                    end_time=end_time,
+                    range_label=request.duration.label,
                 )
                 images.append(Comp.Image.fromBase64(image_base64))
 
             if images:
                 yield event.chain_result(images)
-            elif identifier:
+            elif request.identifier:
                 yield event.plain_result("指定时段内暂无该服务器的趋势数据。")
             else:
                 yield event.plain_result("指定时段内暂无服务器趋势数据。")
         except Exception as exc:
             logger.exception("生成趋势图失败: %s", exc)
             yield event.plain_result("生成趋势图失败，请稍后再试。")
-
-    @staticmethod
-    def _points_in_window(
-        points: list[TrendPoint],
-        start_time: int,
-        end_time: int,
-    ) -> list[dict[str, int]]:
-        return [
-            {"ts": point.timestamp, "count": point.count}
-            for point in points
-            if start_time <= point.timestamp <= end_time
-        ]
