@@ -4,12 +4,12 @@
 
 - 项目：`astrbot_mcgetter_enhanced`
 - 类型：AstrBot Minecraft Java 服务器插件
-- 插件版本：`v2.0.0`
+- 插件版本：`v2.1.0`
 - SQLite schema：`3`
 - AstrBot 接口资料：`4.26.7`，提交 `fed29848ca0b3912ab6a8200a10cd0f2cb080f85`
 - 旧数据来源：JSON `2.3` 及更早格式，仅用于首次迁移
 
-`v2.0.0` 将运行时存储从逐群 JSON 改为插件专属 SQLite，并将整点柱状图改为分钟采样的趋势曲线图。
+`v2.0.0` 将运行时存储从逐群 JSON 改为插件专属 SQLite，并将整点柱状图改为分钟采样的趋势曲线图；`v2.1.0` 完成会话隔离、事务加固、schema v3、分辨率感知绘图、地址策略、资源边界和 CI。
 
 ## 文件职责
 

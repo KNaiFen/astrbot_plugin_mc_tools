@@ -8,7 +8,7 @@
 
 ## 当前状态
 
-- 当前插件版本：`v2.0.0`。
+- 当前插件版本：`v2.1.0`。
 - SQLite schema：`3`。
 - 数据目录：`data/plugin_data/astrbot_mcgetter/`。
 - 正式数据库：`mcgetter.sqlite3`。

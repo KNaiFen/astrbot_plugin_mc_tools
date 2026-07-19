@@ -4,7 +4,7 @@
 
 适用于 AstrBot 的 Minecraft Java 服务器状态与在线人数趋势插件。`/mc` 使用文字快速返回实时状态，`/mcdata` 使用点与平滑曲线展示历史趋势。
 
-当前版本：`v2.0.0`
+当前版本：`v2.1.0`，完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 运行环境：Python `>=3.10`，AstrBot `>=4.16.0,<5.0.0`。项目接口快照和测试基线为 AstrBot `4.26.7`。
 
