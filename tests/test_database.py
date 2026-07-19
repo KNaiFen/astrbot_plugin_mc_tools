@@ -4,6 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import aiosqlite
+
 from script.database import (
     DATABASE_FILENAME,
     DAY_SECONDS,
@@ -130,6 +132,16 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         server = await database.add_server("active", "可用服", "active.example.com")
         self.assertEqual(server["id"], 1)
         self.assertEqual(await database.get_all_servers("cancelled"), {})
+
+    async def test_initialize_failure_closes_connection(self):
+        path = self.data_dir / DATABASE_FILENAME
+        path.write_bytes(b"not-a-sqlite-database")
+        database = McDatabase(path)
+
+        with self.assertRaises(aiosqlite.DatabaseError):
+            await database.initialize()
+
+        self.assertIsNone(database._connection)
 
     async def test_compaction_uses_maximum_and_is_idempotent(self):
         now = 50 * DAY_SECONDS

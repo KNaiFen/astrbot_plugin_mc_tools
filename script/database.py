@@ -258,77 +258,83 @@ class McDatabase:
             return
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = await aiosqlite.connect(self.path)
-        connection.row_factory = aiosqlite.Row
-        self._connection = connection
+        connection: aiosqlite.Connection | None = None
+        try:
+            connection = await aiosqlite.connect(self.path)
+            connection.row_factory = aiosqlite.Row
+            self._connection = connection
 
-        await connection.execute("PRAGMA foreign_keys = ON")
-        await connection.execute("PRAGMA busy_timeout = 5000")
-        await connection.execute(
-            f"PRAGMA journal_mode = {'WAL' if use_wal else 'DELETE'}"
-        )
-        await connection.execute("PRAGMA synchronous = NORMAL")
-
-        current_version = int(
-            (await (await connection.execute("PRAGMA user_version")).fetchone())[0]
-        )
-        if current_version > SCHEMA_VERSION:
-            await self.close()
-            raise RuntimeError(
-                f"数据库版本 {current_version} 高于插件支持版本 {SCHEMA_VERSION}"
+            await connection.execute("PRAGMA foreign_keys = ON")
+            await connection.execute("PRAGMA busy_timeout = 5000")
+            await connection.execute(
+                f"PRAGMA journal_mode = {'WAL' if use_wal else 'DELETE'}"
             )
+            await connection.execute("PRAGMA synchronous = NORMAL")
 
-        await connection.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            ) WITHOUT ROWID;
+            current_version = int(
+                (await (await connection.execute("PRAGMA user_version")).fetchone())[0]
+            )
+            if current_version > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"数据库版本 {current_version} 高于插件支持版本 {SCHEMA_VERSION}"
+                )
 
-            CREATE TABLE IF NOT EXISTS scopes (
-                scope_id TEXT PRIMARY KEY,
-                next_id INTEGER NOT NULL DEFAULT 1 CHECK (next_id >= 1),
-                last_cleanup INTEGER
-            ) WITHOUT ROWID;
+            await connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                ) WITHOUT ROWID;
 
-            CREATE TABLE IF NOT EXISTS servers (
-                scope_id TEXT NOT NULL,
-                server_id INTEGER NOT NULL CHECK (server_id > 0),
-                name TEXT NOT NULL,
-                host TEXT NOT NULL,
-                created_time INTEGER NOT NULL,
-                last_success_time INTEGER,
-                last_failed_time INTEGER,
-                failed_count INTEGER NOT NULL DEFAULT 0 CHECK (failed_count >= 0),
-                PRIMARY KEY (scope_id, server_id),
-                UNIQUE (scope_id, name),
-                FOREIGN KEY (scope_id) REFERENCES scopes(scope_id) ON DELETE CASCADE
-            ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS scopes (
+                    scope_id TEXT PRIMARY KEY,
+                    next_id INTEGER NOT NULL DEFAULT 1 CHECK (next_id >= 1),
+                    last_cleanup INTEGER
+                ) WITHOUT ROWID;
 
-            CREATE INDEX IF NOT EXISTS idx_servers_host ON servers(host);
+                CREATE TABLE IF NOT EXISTS servers (
+                    scope_id TEXT NOT NULL,
+                    server_id INTEGER NOT NULL CHECK (server_id > 0),
+                    name TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    created_time INTEGER NOT NULL,
+                    last_success_time INTEGER,
+                    last_failed_time INTEGER,
+                    failed_count INTEGER NOT NULL DEFAULT 0 CHECK (failed_count >= 0),
+                    PRIMARY KEY (scope_id, server_id),
+                    UNIQUE (scope_id, name),
+                    FOREIGN KEY (scope_id) REFERENCES scopes(scope_id) ON DELETE CASCADE
+                ) WITHOUT ROWID;
 
-            CREATE TABLE IF NOT EXISTS trend_points (
-                scope_id TEXT NOT NULL,
-                server_id INTEGER NOT NULL,
-                bucket_start INTEGER NOT NULL,
-                bucket_minutes INTEGER NOT NULL CHECK (bucket_minutes IN (10, 30, 60)),
-                max_online INTEGER NOT NULL CHECK (max_online >= 0),
-                sample_count INTEGER NOT NULL DEFAULT 1 CHECK (sample_count > 0),
-                PRIMARY KEY (scope_id, server_id, bucket_start),
-                FOREIGN KEY (scope_id, server_id)
-                    REFERENCES servers(scope_id, server_id) ON DELETE CASCADE
-            ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS idx_servers_host ON servers(host);
 
-            CREATE INDEX IF NOT EXISTS idx_trend_time
-                ON trend_points(scope_id, server_id, bucket_start);
-            """
-        )
-        await connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-        await connection.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
-            (str(SCHEMA_VERSION),),
-        )
-        await connection.commit()
+                CREATE TABLE IF NOT EXISTS trend_points (
+                    scope_id TEXT NOT NULL,
+                    server_id INTEGER NOT NULL,
+                    bucket_start INTEGER NOT NULL,
+                    bucket_minutes INTEGER NOT NULL CHECK (bucket_minutes IN (10, 30, 60)),
+                    max_online INTEGER NOT NULL CHECK (max_online >= 0),
+                    sample_count INTEGER NOT NULL DEFAULT 1 CHECK (sample_count > 0),
+                    PRIMARY KEY (scope_id, server_id, bucket_start),
+                    FOREIGN KEY (scope_id, server_id)
+                        REFERENCES servers(scope_id, server_id) ON DELETE CASCADE
+                ) WITHOUT ROWID;
+
+                CREATE INDEX IF NOT EXISTS idx_trend_time
+                    ON trend_points(scope_id, server_id, bucket_start);
+                """
+            )
+            await connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            await connection.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+            await connection.commit()
+        except BaseException:
+            self._connection = None
+            if connection is not None:
+                await connection.close()
+            raise
 
     async def close(self) -> None:
         if self._connection is None:
