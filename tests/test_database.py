@@ -1,6 +1,7 @@
 import asyncio
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -149,6 +150,11 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         database = await self.open_database()
         server = await database.add_server("10001", "主服", "main.example.com")
         await database.record_sample("10001", server["id"], 12_345, 7)
+        failure_time = int(time.time()) + 60
+        await database.record_poll_results(
+            [("10001", server["id"], None)],
+            timestamp=failure_time,
+        )
 
         new_scope = "session:adapter-a:GroupMessage:10001"
         self.assertTrue(await database.migrate_legacy_scope("10001", new_scope))
@@ -157,6 +163,15 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(migrated["name"], "主服")
         points = await database.get_trend_points(new_scope, server["id"], 12_000, 13_000)
         self.assertEqual([point.count for point in points], [7])
+        gaps = await database.get_trend_gaps(
+            new_scope,
+            server["id"],
+            failure_time - 1,
+            failure_time + 1,
+        )
+        self.assertEqual(len(gaps), 1)
+        self.assertEqual(gaps[0].start_time, failure_time)
+        self.assertIsNone(gaps[0].end_time)
         self.assertEqual(
             await database.get_meta("scope_migration:10001"),
             new_scope,
@@ -177,8 +192,9 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_poll_results_update_status_and_only_success_writes_trend(self):
         database = await self.open_database()
-        online = await database.add_server("100", "在线服", "online.example.com")
-        offline = await database.add_server("100", "离线服", "offline.example.com")
+        with patch("script.database.time.time", return_value=12_000):
+            online = await database.add_server("100", "在线服", "online.example.com")
+            offline = await database.add_server("100", "离线服", "offline.example.com")
 
         await database.record_poll_results(
             [
@@ -206,6 +222,69 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             await database.get_trend_points(
                 "100", offline["id"], 12_000, 13_000
+            ),
+            [],
+        )
+        gaps = await database.get_trend_gaps("100", offline["id"], 12_000, 13_000)
+        self.assertEqual(len(gaps), 1)
+        self.assertEqual(gaps[0].start_time, 12_345)
+        self.assertIsNone(gaps[0].end_time)
+
+    async def test_twenty_nine_minute_gap_survives_old_data_compaction(self):
+        now = 50 * DAY_SECONDS
+        database = await self.open_database(now=now)
+        with patch("script.database.time.time", return_value=0):
+            server = await database.add_server("100", "主服", "main.example.com")
+        gap_start = now - 8 * DAY_SECONDS
+
+        for minute in range(29):
+            await database.record_poll_results(
+                [("100", server["id"], None)],
+                timestamp=gap_start + minute * 60,
+            )
+
+        open_gaps = await database.get_trend_gaps(
+            "100",
+            server["id"],
+            gap_start - 1,
+            gap_start + 30 * 60,
+        )
+        self.assertEqual(len(open_gaps), 1)
+        self.assertIsNone(open_gaps[0].end_time)
+        self.assertEqual(open_gaps[0].failure_count, 29)
+
+        gap_end = gap_start + 29 * 60
+        await database.record_poll_results(
+            [("100", server["id"], 4)],
+            timestamp=gap_end,
+        )
+        await database.record_poll_results(
+            [("100", server["id"], None)],
+            timestamp=gap_end - 60,
+        )
+        await database.compact(now=now)
+
+        gaps = await database.get_trend_gaps(
+            "100",
+            server["id"],
+            gap_start - DAY_SECONDS,
+            gap_end + DAY_SECONDS,
+        )
+        self.assertEqual(
+            [
+                (gap.start_time, gap.end_time, gap.failure_count)
+                for gap in gaps
+            ],
+            [(gap_start, gap_end, 29)],
+        )
+
+        await database.delete_server("100", str(server["id"]))
+        self.assertEqual(
+            await database.get_trend_gaps(
+                "100",
+                server["id"],
+                gap_start - DAY_SECONDS,
+                gap_end + DAY_SECONDS,
             ),
             [],
         )
@@ -407,6 +486,38 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             primary_key,
             ["scope_id", "server_id", "bucket_start", "bucket_minutes"],
+        )
+
+    async def test_schema_v4_upgrade_adds_failure_gap_storage(self):
+        database = await self.open_database()
+        server = await database.add_server("100", "主服", "main.example.com")
+        await database.record_sample("100", server["id"], 12_345, 7)
+
+        async with database._transaction() as connection:
+            await connection.execute("DROP TABLE trend_gaps")
+            await connection.execute("PRAGMA user_version = 4")
+            await connection.execute(
+                "UPDATE meta SET value = '4' WHERE key = 'schema_version'"
+            )
+
+        await database.close()
+        upgraded = McDatabase(self.data_dir / DATABASE_FILENAME)
+        await upgraded.initialize()
+        self.database = upgraded
+
+        cursor = await upgraded.connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'trend_gaps'"
+        )
+        self.assertIsNotNone(await cursor.fetchone())
+        cursor = await upgraded.connection.execute("PRAGMA index_list('trend_gaps')")
+        indexes = {row["name"]: bool(row["unique"]) for row in await cursor.fetchall()}
+        self.assertTrue(indexes["idx_trend_gaps_open"])
+        self.assertEqual(
+            [
+                point.count
+                for point in await upgraded.get_trend_points("100", 1, 12_000, 13_000)
+            ],
+            [7],
         )
 
     async def test_schema_v1_upgrades_indexes_without_losing_data(self):

@@ -19,7 +19,7 @@ import aiosqlite
 logger = logging.getLogger("astrbot")
 
 DATABASE_FILENAME = "mcgetter.sqlite3"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 MAX_SERVERS_PER_SCOPE = 50
 ONE_MINUTE = 1
 TEN_MINUTES = 10
@@ -45,6 +45,21 @@ _TREND_POINTS_SCHEMA = """
         max_online INTEGER NOT NULL CHECK (max_online >= 0),
         sample_count INTEGER NOT NULL DEFAULT 1 CHECK (sample_count > 0),
         PRIMARY KEY (scope_id, server_id, bucket_start, bucket_minutes),
+        FOREIGN KEY (scope_id, server_id)
+            REFERENCES servers(scope_id, server_id) ON DELETE CASCADE
+    ) WITHOUT ROWID
+"""
+
+_TREND_GAPS_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS trend_gaps (
+        scope_id TEXT NOT NULL,
+        server_id INTEGER NOT NULL,
+        gap_start INTEGER NOT NULL CHECK (gap_start >= 0),
+        gap_end INTEGER,
+        last_failure_time INTEGER NOT NULL CHECK (last_failure_time >= gap_start),
+        failure_count INTEGER NOT NULL DEFAULT 1 CHECK (failure_count > 0),
+        CHECK (gap_end IS NULL OR gap_end >= last_failure_time),
+        PRIMARY KEY (scope_id, server_id, gap_start),
         FOREIGN KEY (scope_id, server_id)
             REFERENCES servers(scope_id, server_id) ON DELETE CASCADE
     ) WITHOUT ROWID
@@ -80,6 +95,7 @@ _CORE_SCHEMA_STATEMENTS = (
     ) WITHOUT ROWID
     """,
     _TREND_POINTS_SCHEMA,
+    _TREND_GAPS_SCHEMA,
 )
 
 _SCHEMA_INDEX_STATEMENTS = (
@@ -90,6 +106,11 @@ _SCHEMA_INDEX_STATEMENTS = (
     """
     CREATE INDEX IF NOT EXISTS idx_trend_rollup
     ON trend_points(bucket_minutes, bucket_start, scope_id, server_id)
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_trend_gaps_open
+    ON trend_gaps(scope_id, server_id)
+    WHERE gap_end IS NULL
     """,
 )
 
@@ -104,6 +125,13 @@ class TrendPoint:
     count: int
     resolution_minutes: int
     sample_count: int
+
+
+@dataclass(frozen=True)
+class TrendGap:
+    start_time: int
+    end_time: int | None
+    failure_count: int
 
 
 def bucket_start(timestamp: int, minutes: int) -> int:
@@ -733,6 +761,19 @@ class McDatabase:
                 (scope_id, legacy_scope_id),
             )
             await connection.execute(
+                """
+                INSERT INTO trend_gaps(
+                    scope_id, server_id, gap_start, gap_end,
+                    last_failure_time, failure_count
+                )
+                SELECT ?, server_id, gap_start, gap_end,
+                       last_failure_time, failure_count
+                FROM trend_gaps
+                WHERE scope_id = ?
+                """,
+                (scope_id, legacy_scope_id),
+            )
+            await connection.execute(
                 "DELETE FROM scopes WHERE scope_id = ?",
                 (legacy_scope_id,),
             )
@@ -932,6 +973,12 @@ class McDatabase:
                     """,
                     (timestamp, scope_id, server_id),
                 )
+                await self._close_failure_gap(
+                    connection,
+                    scope_id=scope_id,
+                    server_id=server_id,
+                    timestamp=timestamp,
+                )
             else:
                 cursor = await connection.execute(
                     """
@@ -941,9 +988,87 @@ class McDatabase:
                     """,
                     (timestamp, scope_id, server_id),
                 )
+                await self._record_failure_gap(
+                    connection,
+                    scope_id=scope_id,
+                    server_id=server_id,
+                    timestamp=timestamp,
+                )
             if cursor.rowcount != 1:
                 raise RuntimeError("更新服务器状态时记录数量异常")
         return True
+
+    async def _record_failure_gap(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        scope_id: str,
+        server_id: int,
+        timestamp: int,
+    ) -> None:
+        cursor = await connection.execute(
+            """
+            SELECT gap_start, last_failure_time
+            FROM trend_gaps
+            WHERE scope_id = ? AND server_id = ? AND gap_end IS NULL
+            """,
+            (scope_id, server_id),
+        )
+        current = await cursor.fetchone()
+        if current is not None:
+            if int(timestamp) < int(current["last_failure_time"]):
+                return
+            await connection.execute(
+                """
+                UPDATE trend_gaps
+                SET last_failure_time = ?, failure_count = failure_count + 1
+                WHERE scope_id = ? AND server_id = ? AND gap_start = ?
+                """,
+                (timestamp, scope_id, server_id, int(current["gap_start"])),
+            )
+            return
+
+        cursor = await connection.execute(
+            """
+            SELECT last_success_time
+            FROM servers
+            WHERE scope_id = ? AND server_id = ?
+            """,
+            (scope_id, server_id),
+        )
+        server = await cursor.fetchone()
+        if server is None:
+            return
+        last_success = server["last_success_time"]
+        if last_success is not None and int(last_success) >= int(timestamp):
+            return
+        await connection.execute(
+            """
+            INSERT INTO trend_gaps(
+                scope_id, server_id, gap_start, gap_end,
+                last_failure_time, failure_count
+            ) VALUES(?, ?, ?, NULL, ?, 1)
+            """,
+            (scope_id, server_id, timestamp, timestamp),
+        )
+
+    async def _close_failure_gap(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        scope_id: str,
+        server_id: int,
+        timestamp: int,
+    ) -> None:
+        await connection.execute(
+            """
+            UPDATE trend_gaps
+            SET gap_end = ?
+            WHERE scope_id = ? AND server_id = ? AND gap_end IS NULL
+              AND gap_start <= ? AND last_failure_time <= ?
+            """,
+            (timestamp, scope_id, server_id, timestamp, timestamp),
+        )
 
     async def _upsert_point(
         self,
@@ -1034,6 +1159,13 @@ class McDatabase:
                             scope_id,
                             server_id,
                         )
+                    else:
+                        await self._record_failure_gap(
+                            connection,
+                            scope_id=scope_id,
+                            server_id=int(server_id),
+                            timestamp=recorded_at,
+                        )
                     continue
 
                 cursor = await connection.execute(
@@ -1051,6 +1183,12 @@ class McDatabase:
                         server_id,
                     )
                     continue
+                await self._close_failure_gap(
+                    connection,
+                    scope_id=scope_id,
+                    server_id=int(server_id),
+                    timestamp=recorded_at,
+                )
                 await self._upsert_point(
                     connection,
                     scope_id=scope_id,
@@ -1233,6 +1371,39 @@ class McDatabase:
                     int(row["bucket_minutes"]),
                 ),
                 sample_count=int(row["sample_count"]),
+            )
+            for row in rows
+        ]
+
+    async def get_trend_gaps(
+        self,
+        scope_id: str,
+        server_id: int | str,
+        start_time: int,
+        end_time: int,
+    ) -> list[TrendGap]:
+        async with self._operation_lock:
+            cursor = await self.connection.execute(
+                """
+                SELECT gap_start, gap_end, failure_count
+                FROM trend_gaps
+                WHERE scope_id = ? AND server_id = ?
+                  AND gap_start < ?
+                  AND (gap_end IS NULL OR gap_end > ?)
+                ORDER BY gap_start
+                """,
+                (scope_id, int(server_id), int(end_time), int(start_time)),
+            )
+            rows = await cursor.fetchall()
+        return [
+            TrendGap(
+                start_time=int(row["gap_start"]),
+                end_time=(
+                    int(row["gap_end"])
+                    if row["gap_end"] is not None
+                    else None
+                ),
+                failure_count=int(row["failure_count"]),
             )
             for row in rows
         ]
