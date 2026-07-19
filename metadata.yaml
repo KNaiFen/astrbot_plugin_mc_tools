@@ -1,6 +1,6 @@
 name: astrbot_plugin_mcgetter_enhanced
 desc: 查询 Minecraft 服务器实时状态、玩家列表与在线人数趋势曲线
-version: v2.3.0
+version: v2.4.0
 author: 薄暝
 repo: https://github.com/xiaoxi68/astrbot_mcgetter_enhanced
 astrbot_version: ">=4.16.0,<5.0.0"

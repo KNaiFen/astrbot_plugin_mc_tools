@@ -8,7 +8,7 @@
 
 ## 当前状态
 
-- 当前插件版本：`v2.3.0`。
+- 当前插件版本：`v2.4.0`。
 - SQLite schema：`5`。
 - 数据目录：`data/plugin_data/astrbot_mcgetter/`。
 - 正式数据库：`mcgetter.sqlite3`。
@@ -21,7 +21,7 @@
 - `main.py`：9 个命令、统一会话 scope、SQLite 生命周期、实时查询、分钟采样和小时压缩调度。
 - `script/database.py`：五表 schema v5、scope 配额、唯一地址、CRUD、趋势与失败区间事务、显示桶 MAX、分层压缩和旧 JSON 原子迁移。
 - `script/mcdata_args.py`：`/mcdata` 参数兼容、单位与 365 天边界。
-- `script/trend_chart.py`：Grafana 式像素查询间隔、显示桶 MAX、显式与推断缺口、线性曲线、共线点精简、北京时间标签和紧凑调色板 PNG。
+- `script/trend_chart.py`：Grafana 式像素查询间隔、显示桶 MAX、严格桶覆盖断线、红色 `-1` 故障轨道、共线点精简、北京时间跨日线和紧凑调色板 PNG。
 - `script/get_server_info.py`：轻量 `mcstatus` 与单服查询时按需获取的 CSU 玩家列表。
 - `script/server_address.py`：服务器地址规范化、端口校验和最终非公网端点阻断。
 - `resource/NotoSansCJKsc-Regular.subset.otf`：OFL-1.1 的约 3.2 MiB 常用中文字体子集；许可证和来源见 `resource/README.md`。
@@ -34,7 +34,7 @@
 - 服务器 ID 在 scope 内单调递增且不复用。
 - 趋势当前 24 小时为 1 分钟、24 小时至 7 天为 10 分钟、7 天至 30 天为 30 分钟、30 天以上为永久 60 分钟最大值桶。
 - schema v5 以 `(scope_id, server_id, bucket_start, bucket_minutes)` 为趋势主键；旧粗粒度点不会被伪造为分钟数据，可与新点共存并由后续压缩归并。
-- 连续查询失败使用 `trend_gaps` 半开区间永久保留；失败不写人数 0，下一次成功关闭区间，迟到事件不能重开已结束缺口。
+- 连续查询失败使用 `trend_gaps` 半开区间永久保留；失败不写人数 0 或 -1，下一次成功关闭区间，迟到事件不能重开已结束缺口。`-1` 仅为图表渲染哨兵。
 - 所有存储时间为 Unix 秒，显示为 `Asia/Shanghai`。
 - 删除服务器必须级联删除趋势点和失败区间。
 - 运行时 scope 为 `session:{event.unified_msg_origin}`；旧纯群号 scope 首次访问时原子迁移，归属不明的旧空私聊 scope 不自动认领。
@@ -44,7 +44,7 @@
 - `/mc` 无参数返回一条多行文字摘要，状态行固定为 `[ID]名称: 状态`；指定名称或 ID 时才显示玩家名称。
 - `/mcdata` 默认 `24h`，无单位或 `h` 表示小时，`d` 表示天，最大 `365d`。
 - `/mcdata` 单个纯数字匹配 ID 时优先视为服务器，否则视为全服小时数。
-- 历史图不依赖服务器当前可达性，全服模式只渲染有数据的服务器。
+- 历史图不依赖服务器当前可达性；人数点或失败区间任一存在即可渲染，全服模式跳过两者都没有的服务器。
 
 ## 后台契约
 
@@ -77,5 +77,5 @@
 - 单元测试：`python3 -m unittest discover -s tests -v`
 - 静态检查：`ruff check main.py script tests`
 - 覆盖数据库、迁移、命令、采样生命周期、参数和 PNG 渲染。
-- CI 使用 Python 3.10/3.12，并检查依赖、91 项测试、Ruff、编译和 16 MB 市场包上限；当前 Git 归档约 2.8 MiB。
+- CI 使用 Python 3.10/3.12，并检查依赖、101 项测试、Ruff、编译和 16 MB 市场包上限；当前 Git 归档约 2.8 MiB。
 - 真实 AstrBot 加载、权限、平台消息和热重载仍需外部测试环境。
