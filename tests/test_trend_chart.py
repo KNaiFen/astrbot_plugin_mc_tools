@@ -15,6 +15,7 @@ from script.trend_chart import (
     TrendSeriesPoint,
     _load_font,
     aggregate_history_max,
+    build_day_divider_timestamps,
     build_target_timestamps,
     calculate_query_interval,
     format_axis_timestamp,
@@ -56,6 +57,42 @@ class TrendChartTests(unittest.TestCase):
                 targets[index + 1] - targets[index] == 100
                 for index in range(AXIS_CANDIDATE_COUNT - 1)
             )
+        )
+
+    def test_day_dividers_use_shanghai_midnights_for_two_to_eight_days(self):
+        start = int(datetime(2026, 1, 30, 12, tzinfo=SHANGHAI).timestamp())
+
+        two_days = build_day_divider_timestamps(start, start + 2 * 24 * 3600)
+        eight_days = build_day_divider_timestamps(start, start + 8 * 24 * 3600)
+
+        self.assertEqual(
+            [datetime.fromtimestamp(value, SHANGHAI) for value in two_days],
+            [
+                datetime(2026, 1, 31, 0, tzinfo=SHANGHAI),
+                datetime(2026, 2, 1, 0, tzinfo=SHANGHAI),
+            ],
+        )
+        self.assertEqual(len(eight_days), 8)
+        self.assertEqual(
+            datetime.fromtimestamp(eight_days[-1], SHANGHAI),
+            datetime(2026, 2, 7, 0, tzinfo=SHANGHAI),
+        )
+        self.assertEqual(
+            build_day_divider_timestamps(start, start + 2 * 24 * 3600 - 1),
+            [],
+        )
+        self.assertEqual(
+            build_day_divider_timestamps(start, start + 8 * 24 * 3600 + 1),
+            [],
+        )
+
+    def test_day_dividers_strictly_exclude_window_edges(self):
+        start = int(datetime(2026, 2, 1, 0, tzinfo=SHANGHAI).timestamp())
+        end = start + 2 * 24 * 3600
+
+        self.assertEqual(
+            build_day_divider_timestamps(start, end),
+            [int(datetime(2026, 2, 2, 0, tzinfo=SHANGHAI).timestamp())],
         )
 
     def test_query_interval_uses_plot_width_and_nice_steps(self):
@@ -362,6 +399,29 @@ class TrendChartTests(unittest.TestCase):
             image.height - 70 - max(green_rows),
             UNREACHABLE_LANE_HEIGHT - 4,
         )
+
+    def test_two_day_png_contains_dashed_midnight_dividers(self):
+        start = int(datetime(2026, 1, 30, 12, tzinfo=SHANGHAI).timestamp())
+        end = start + 2 * 24 * 3600
+        encoded = generate_trend_chart_image(
+            [],
+            "测试服务器",
+            start_time=start,
+            end_time=end,
+            range_label="2 天",
+        )
+        image = Image.open(io.BytesIO(base64.b64decode(encoded))).convert("RGB")
+
+        for timestamp in build_day_divider_timestamps(start, end):
+            expected_x = round(78 + 890 * (timestamp - start) / (end - start))
+            red_rows = {
+                y
+                for x in range(expected_x - 2, expected_x + 3)
+                for y in range(112, image.height - 70)
+                if is_unreachable_pixel(image.getpixel((x, y)))
+            }
+            self.assertGreater(len(red_rows), 30)
+            self.assertLess(len(red_rows), image.height - 182)
 
     def test_open_unreachable_interval_renders_without_population_points(self):
         start = int(datetime(2026, 7, 18, 12, tzinfo=SHANGHAI).timestamp())

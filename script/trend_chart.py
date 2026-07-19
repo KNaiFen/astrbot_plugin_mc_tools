@@ -4,7 +4,7 @@ import base64
 import io
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, time as datetime_time, timedelta
 from pathlib import Path
 from typing import Sequence
 from zoneinfo import ZoneInfo
@@ -24,6 +24,10 @@ PLOT_RIGHT_PADDING_PIXELS = 32
 POINT_VISIBILITY_SPACING = 8
 UNREACHABLE_LANE_HEIGHT = 32
 MIN_QUERY_INTERVAL_SECONDS = 60
+DAY_SECONDS = 24 * 60 * 60
+DAY_DIVIDER_MIN_DURATION_SECONDS = 2 * DAY_SECONDS
+DAY_DIVIDER_MAX_DURATION_SECONDS = 8 * DAY_SECONDS
+DAY_DIVIDER_DASH_PIXELS = 4
 _NICE_INTERVALS_SECONDS = (
     60,
     2 * 60,
@@ -56,6 +60,7 @@ CURVE = (82, 214, 164)
 POINT = (255, 184, 77)
 UNREACHABLE = (244, 92, 92)
 UNREACHABLE_LABEL = "-1"
+DAY_DIVIDER = (184, 82, 82)
 
 
 @dataclass(frozen=True)
@@ -89,6 +94,35 @@ def build_target_timestamps(
         float(start_time) + interval * index
         for index in range(point_count - 1)
     ] + [float(end_time)]
+
+
+def build_day_divider_timestamps(
+    start_time: int | float,
+    end_time: int | float,
+) -> list[int]:
+    duration_seconds = float(end_time) - float(start_time)
+    if not (
+        DAY_DIVIDER_MIN_DURATION_SECONDS
+        <= duration_seconds
+        <= DAY_DIVIDER_MAX_DURATION_SECONDS
+    ):
+        return []
+
+    candidate_date = datetime.fromtimestamp(start_time, SHANGHAI_TZ).date()
+    dividers: list[int] = []
+    while True:
+        midnight = datetime.combine(
+            candidate_date,
+            datetime_time.min,
+            SHANGHAI_TZ,
+        )
+        timestamp = int(midnight.timestamp())
+        if timestamp >= end_time:
+            break
+        if timestamp > start_time:
+            dividers.append(timestamp)
+        candidate_date += timedelta(days=1)
+    return dividers
 
 
 def max_data_points_for_width(width: int = DEFAULT_CHART_WIDTH) -> int:
@@ -559,6 +593,19 @@ def generate_trend_chart_image(
             fill=MUTED,
             font=axis_font,
         )
+
+    divider_dash = DAY_DIVIDER_DASH_PIXELS * scale
+    for timestamp in build_day_divider_timestamps(start_time, end_time):
+        x = x_at(timestamp)
+        dash_start = top
+        while dash_start < bottom:
+            dash_end = min(bottom, dash_start + divider_dash)
+            draw.line(
+                (x, dash_start, x, dash_end),
+                fill=DAY_DIVIDER,
+                width=scale,
+            )
+            dash_start += divider_dash * 2
 
     runs = split_series_on_gaps(
         series,
