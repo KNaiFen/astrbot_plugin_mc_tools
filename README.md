@@ -1,7 +1,5 @@
 # astrbot_mcgetter_enhanced
 
-[![CI](https://github.com/xiaoxi68/astrbot_mcgetter_enhanced/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaoxi68/astrbot_mcgetter_enhanced/actions/workflows/ci.yml)
-
 适用于 AstrBot 的 Minecraft Java 服务器实时状态与在线人数趋势插件。`/mc` 使用多行文字查询当前状态，`/mcdata` 使用按图宽聚合的时间序列曲线展示历史人数和服务器故障区间。
 
 当前版本：`v2.5.0`，完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
@@ -288,7 +286,6 @@ CI 在 Python 3.10 和 3.12 上执行依赖检查、全量测试、Ruff、编译
 
 趋势图内置 Noto Sans CJK SC 字体子集使用 SIL Open Font License 1.1，来源、子集范围和完整许可证见 [resource/README.md](resource/README.md) 与 [resource/NotoSansCJK-LICENSE.txt](resource/NotoSansCJK-LICENSE.txt)。
 
-## 支持
+## 相关资料
 
 - [AstrBot 文档](https://astrbot.app)
-- [GitHub Issues](https://github.com/xiaoxi68/astrbot_mcgetter_enhanced/issues)

@@ -32,5 +32,5 @@
 - [x] README 按当前安装、升级、命令、存储、图表、安全和排障行为完成重整。
 - [x] 隐藏连续共线中间点，只保留线段端点、转折点和孤立点。
 - [x] README 与 `LICENSE` 许可证说明统一为 AGPL-3.0。
-- [x] README 与 `metadata.yaml` 使用同一仓库地址。
+- [x] 清空已脱离维护关系的旧仓库地址，并移除 README 中对应的徽章和反馈链接。
 - [x] 消息组件切换到 `astrbot.api.message_components` 公共入口。
