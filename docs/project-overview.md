@@ -5,7 +5,7 @@
 - 项目：`astrbot_mcgetter_enhanced`
 - 类型：AstrBot Minecraft Java 服务器插件
 - 插件版本：`v2.0.0`
-- SQLite schema：`1`
+- SQLite schema：`2`
 - AstrBot 接口资料：`4.26.7`，提交 `fed29848ca0b3912ab6a8200a10cd0f2cb080f85`
 - 旧数据来源：JSON `2.3` 及更早格式，仅用于首次迁移
 
@@ -77,6 +77,8 @@ data/plugin_data/astrbot_mcgetter/mcgetter.sqlite3
 - `foreign_keys=ON`
 - `busy_timeout=5000`
 
+schema v1 会在启动时原地升级到 v2：数据表和记录保持不变，删除与 WITHOUT ROWID 主键重复的趋势索引，新增地址查找和全局压缩索引；版本号与索引变更在同一事务提交。
+
 ### `meta`
 
 键值元数据，包括 schema 版本、旧数据导入时间和最近压缩时间。
@@ -99,7 +101,7 @@ data/plugin_data/astrbot_mcgetter/mcgetter.sqlite3
 - `max_online`：桶内最高在线人数。
 - `sample_count`：合并到该桶的采样数量。
 
-外键 `(scope_id, server_id)` 指向 `servers` 并启用 `ON DELETE CASCADE`。查询按 scope、服务器、桶起始时间排列；对外返回桶中点时间。
+外键 `(scope_id, server_id)` 指向 `servers` 并启用 `ON DELETE CASCADE`。主键支持按 scope、服务器和时间查询；`idx_trend_rollup(bucket_minutes, bucket_start, scope_id, server_id)` 支持压缩任务按粒度和截止时间扫描；对外返回桶中点时间。
 
 ## 旧 JSON 迁移
 

@@ -19,7 +19,7 @@ import aiosqlite
 logger = logging.getLogger("astrbot")
 
 DATABASE_FILENAME = "mcgetter.sqlite3"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 TEN_MINUTES = 10
 THIRTY_MINUTES = 30
 SIXTY_MINUTES = 60
@@ -32,6 +32,61 @@ _OPEN_LOCKS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop,
     dict[str, asyncio.Lock],
 ] = weakref.WeakKeyDictionary()
+
+_CORE_SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    ) WITHOUT ROWID
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS scopes (
+        scope_id TEXT PRIMARY KEY,
+        next_id INTEGER NOT NULL DEFAULT 1 CHECK (next_id >= 1),
+        last_cleanup INTEGER
+    ) WITHOUT ROWID
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS servers (
+        scope_id TEXT NOT NULL,
+        server_id INTEGER NOT NULL CHECK (server_id > 0),
+        name TEXT NOT NULL,
+        host TEXT NOT NULL,
+        created_time INTEGER NOT NULL,
+        last_success_time INTEGER,
+        last_failed_time INTEGER,
+        failed_count INTEGER NOT NULL DEFAULT 0 CHECK (failed_count >= 0),
+        PRIMARY KEY (scope_id, server_id),
+        UNIQUE (scope_id, name),
+        FOREIGN KEY (scope_id) REFERENCES scopes(scope_id) ON DELETE CASCADE
+    ) WITHOUT ROWID
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS trend_points (
+        scope_id TEXT NOT NULL,
+        server_id INTEGER NOT NULL,
+        bucket_start INTEGER NOT NULL,
+        bucket_minutes INTEGER NOT NULL CHECK (bucket_minutes IN (10, 30, 60)),
+        max_online INTEGER NOT NULL CHECK (max_online >= 0),
+        sample_count INTEGER NOT NULL DEFAULT 1 CHECK (sample_count > 0),
+        PRIMARY KEY (scope_id, server_id, bucket_start),
+        FOREIGN KEY (scope_id, server_id)
+            REFERENCES servers(scope_id, server_id) ON DELETE CASCADE
+    ) WITHOUT ROWID
+    """,
+)
+
+_SCHEMA_V2_INDEX_STATEMENTS = (
+    """
+    CREATE INDEX IF NOT EXISTS idx_servers_scope_host
+    ON servers(scope_id, host)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_trend_rollup
+    ON trend_points(bucket_minutes, bucket_start, scope_id, server_id)
+    """,
+)
 
 
 class LegacyMigrationError(RuntimeError):
@@ -421,57 +476,23 @@ class McDatabase:
                     f"数据库版本 {current_version} 高于插件支持版本 {SCHEMA_VERSION}"
                 )
 
-            await connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS meta (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                ) WITHOUT ROWID;
-
-                CREATE TABLE IF NOT EXISTS scopes (
-                    scope_id TEXT PRIMARY KEY,
-                    next_id INTEGER NOT NULL DEFAULT 1 CHECK (next_id >= 1),
-                    last_cleanup INTEGER
-                ) WITHOUT ROWID;
-
-                CREATE TABLE IF NOT EXISTS servers (
-                    scope_id TEXT NOT NULL,
-                    server_id INTEGER NOT NULL CHECK (server_id > 0),
-                    name TEXT NOT NULL,
-                    host TEXT NOT NULL,
-                    created_time INTEGER NOT NULL,
-                    last_success_time INTEGER,
-                    last_failed_time INTEGER,
-                    failed_count INTEGER NOT NULL DEFAULT 0 CHECK (failed_count >= 0),
-                    PRIMARY KEY (scope_id, server_id),
-                    UNIQUE (scope_id, name),
-                    FOREIGN KEY (scope_id) REFERENCES scopes(scope_id) ON DELETE CASCADE
-                ) WITHOUT ROWID;
-
-                CREATE INDEX IF NOT EXISTS idx_servers_host ON servers(host);
-
-                CREATE TABLE IF NOT EXISTS trend_points (
-                    scope_id TEXT NOT NULL,
-                    server_id INTEGER NOT NULL,
-                    bucket_start INTEGER NOT NULL,
-                    bucket_minutes INTEGER NOT NULL CHECK (bucket_minutes IN (10, 30, 60)),
-                    max_online INTEGER NOT NULL CHECK (max_online >= 0),
-                    sample_count INTEGER NOT NULL DEFAULT 1 CHECK (sample_count > 0),
-                    PRIMARY KEY (scope_id, server_id, bucket_start),
-                    FOREIGN KEY (scope_id, server_id)
-                        REFERENCES servers(scope_id, server_id) ON DELETE CASCADE
-                ) WITHOUT ROWID;
-
-                CREATE INDEX IF NOT EXISTS idx_trend_time
-                    ON trend_points(scope_id, server_id, bucket_start);
-                """
-            )
-            await connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            await connection.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
-                (str(SCHEMA_VERSION),),
-            )
-            await connection.commit()
+            await connection.execute("BEGIN IMMEDIATE")
+            try:
+                for statement in _CORE_SCHEMA_STATEMENTS:
+                    await connection.execute(statement)
+                await connection.execute("DROP INDEX IF EXISTS idx_servers_host")
+                await connection.execute("DROP INDEX IF EXISTS idx_trend_time")
+                for statement in _SCHEMA_V2_INDEX_STATEMENTS:
+                    await connection.execute(statement)
+                await connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                await connection.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+                    (str(SCHEMA_VERSION),),
+                )
+                await connection.commit()
+            except BaseException:
+                await asyncio.shield(connection.rollback())
+                raise
         except BaseException:
             self._connection = None
             if connection is not None:

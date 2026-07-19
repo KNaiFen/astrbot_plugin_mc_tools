@@ -88,7 +88,7 @@ ID: 9 九号服：2 人在线
 data/plugin_data/astrbot_mcgetter/mcgetter.sqlite3
 ```
 
-数据库启用 WAL、`synchronous=NORMAL`、外键和查询索引。服务器配置、状态字段和趋势点统一存储在 `scopes`、`servers`、`trend_points`、`meta` 四张表中。删除服务器时，其趋势数据由外键级联删除。
+数据库启用 WAL、`synchronous=NORMAL`、外键和查询索引。schema v2 使用 `(scope_id, host)` 加速地址查找，并使用 `(bucket_minutes, bucket_start, scope_id, server_id)` 加速分层压缩。服务器配置、状态字段和趋势点统一存储在 `scopes`、`servers`、`trend_points`、`meta` 四张表中；删除服务器时，其趋势数据由外键级联删除。
 
 所有时间在数据库内使用 Unix 秒；用户可见时间按 `Asia/Shanghai` 显示。
 

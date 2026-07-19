@@ -9,7 +9,7 @@
 ## 当前状态
 
 - 当前插件版本：`v2.0.0`。
-- SQLite schema：`1`。
+- SQLite schema：`2`。
 - 数据目录：`data/plugin_data/astrbot_mcgetter/`。
 - 正式数据库：`mcgetter.sqlite3`。
 - AstrBot 接口资料固定到 `4.26.7`、提交 `fed29848ca0b3912ab6a8200a10cd0f2cb080f85`。
@@ -18,7 +18,7 @@
 ## 架构摘要
 
 - `main.py`：9 个命令、统一会话 scope、SQLite 生命周期、实时查询、分钟采样和小时压缩调度。
-- `script/database.py`：四表 schema、CRUD、趋势事务、分层压缩和旧 JSON 原子迁移。
+- `script/database.py`：四表 schema v2、CRUD、趋势事务、分层压缩和旧 JSON 原子迁移。
 - `script/mcdata_args.py`：`/mcdata` 参数兼容、单位与 365 天边界。
 - `script/trend_chart.py`：固定 21 点、最近邻缺口、北京时间标签和防过冲曲线。
 - `script/get_server_info.py`：`mcstatus` 与 CSU 玩家列表特例。

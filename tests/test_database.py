@@ -12,6 +12,7 @@ from script.database import (
     DAY_SECONDS,
     LegacyMigrationError,
     McDatabase,
+    SCHEMA_VERSION,
     SIXTY_MINUTES,
     TEN_MINUTES,
     THIRTY_MINUTES,
@@ -281,6 +282,69 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(permanent), 1)
         self.assertEqual(permanent[0].resolution_minutes, SIXTY_MINUTES)
+
+    async def test_schema_v1_upgrades_indexes_without_losing_data(self):
+        database = await self.open_database()
+        server = await database.add_server("100", "主服", "main.example.com")
+        await database.record_sample("100", server["id"], 12_345, 7)
+
+        async with database._transaction() as connection:
+            await connection.execute("DROP INDEX idx_servers_scope_host")
+            await connection.execute("DROP INDEX idx_trend_rollup")
+            await connection.execute(
+                "CREATE INDEX idx_servers_host ON servers(host)"
+            )
+            await connection.execute(
+                """
+                CREATE INDEX idx_trend_time
+                ON trend_points(scope_id, server_id, bucket_start)
+                """
+            )
+            await connection.execute("PRAGMA user_version = 1")
+            await connection.execute(
+                "UPDATE meta SET value = '1' WHERE key = 'schema_version'"
+            )
+
+        await database.close()
+        upgraded = McDatabase(self.data_dir / DATABASE_FILENAME)
+        await upgraded.initialize()
+        self.database = upgraded
+
+        cursor = await upgraded.connection.execute("PRAGMA user_version")
+        self.assertEqual((await cursor.fetchone())[0], SCHEMA_VERSION)
+        self.assertEqual(await upgraded.get_meta("schema_version"), str(SCHEMA_VERSION))
+        self.assertEqual((await upgraded.get_server("100", "1"))["name"], "主服")
+        self.assertEqual(
+            [
+                point.count
+                for point in await upgraded.get_trend_points("100", 1, 12_000, 13_000)
+            ],
+            [7],
+        )
+
+        async def index_names(table):
+            cursor = await upgraded.connection.execute(f"PRAGMA index_list('{table}')")
+            return {row["name"] for row in await cursor.fetchall()}
+
+        server_indexes = await index_names("servers")
+        trend_indexes = await index_names("trend_points")
+        self.assertIn("idx_servers_scope_host", server_indexes)
+        self.assertNotIn("idx_servers_host", server_indexes)
+        self.assertIn("idx_trend_rollup", trend_indexes)
+        self.assertNotIn("idx_trend_time", trend_indexes)
+
+        cursor = await upgraded.connection.execute(
+            """
+            EXPLAIN QUERY PLAN
+            SELECT scope_id, server_id, MAX(max_online)
+            FROM trend_points
+            WHERE bucket_minutes IN (10, 30) AND bucket_start < ?
+            GROUP BY scope_id, server_id
+            """,
+            (20_000,),
+        )
+        plan = "\n".join(row["detail"] for row in await cursor.fetchall())
+        self.assertIn("idx_trend_rollup", plan)
 
     async def test_imports_current_old_and_single_trend_formats_once(self):
         now = 2_000_000_000
