@@ -1,0 +1,798 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, AsyncIterator, Iterable, Sequence
+
+import aiosqlite
+
+
+logger = logging.getLogger("astrbot")
+
+DATABASE_FILENAME = "mcgetter.sqlite3"
+SCHEMA_VERSION = 1
+TEN_MINUTES = 10
+THIRTY_MINUTES = 30
+SIXTY_MINUTES = 60
+DAY_SECONDS = 24 * 60 * 60
+WEEK_SECONDS = 7 * DAY_SECONDS
+AUTO_CLEANUP_DAYS = 10
+
+_BACKUP_MARKERS = (".invalid-", ".empty-", ".corrupt-")
+
+
+class LegacyMigrationError(RuntimeError):
+    """旧 JSON 无法完整迁移时抛出。"""
+
+
+@dataclass(frozen=True)
+class TrendPoint:
+    timestamp: int
+    count: int
+    resolution_minutes: int
+    sample_count: int
+
+
+def bucket_start(timestamp: int, minutes: int) -> int:
+    seconds = minutes * 60
+    return int(timestamp // seconds * seconds)
+
+
+def resolution_for_timestamp(timestamp: int, now: int) -> int:
+    age = max(0, now - timestamp)
+    if age < DAY_SECONDS:
+        return TEN_MINUTES
+    if age < WEEK_SECONDS:
+        return THIRTY_MINUTES
+    return SIXTY_MINUTES
+
+
+def _server_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
+    return {
+        "id": int(row["server_id"]),
+        "name": row["name"],
+        "host": row["host"],
+        "created_time": int(row["created_time"]),
+        "last_success_time": row["last_success_time"],
+        "last_failed_time": row["last_failed_time"],
+        "failed_count": int(row["failed_count"]),
+    }
+
+
+def _is_primary_json(path: Path) -> bool:
+    if path.suffix != ".json" or path.name.endswith(".tmp"):
+        return False
+    return not any(marker in path.name for marker in _BACKUP_MARKERS)
+
+
+def _normalize_legacy_data(
+    raw: dict[str, Any],
+    *,
+    scope_id: str,
+    now: int,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise LegacyMigrationError(f"{scope_id}.json 顶层不是 JSON 对象")
+
+    if isinstance(raw.get("servers"), dict):
+        source_servers = raw.get("servers", {})
+        source_trends = raw.get("trends", {}) if isinstance(raw.get("trends"), dict) else {}
+        old_trend = raw.get("trend") if isinstance(raw.get("trend"), dict) else None
+        next_id = int(raw.get("next_id", 1) or 1)
+        last_cleanup = raw.get("last_cleanup")
+    elif any(
+        isinstance(value, dict) and "host" in value
+        for value in raw.values()
+    ):
+        source_servers = raw
+        source_trends = {}
+        old_trend = None
+        next_id = 1
+        last_cleanup = None
+    elif not raw:
+        source_servers = {}
+        source_trends = {}
+        old_trend = None
+        next_id = 1
+        last_cleanup = None
+    else:
+        raise LegacyMigrationError(f"{scope_id}.json 格式无法识别")
+
+    servers: dict[int, dict[str, Any]] = {}
+    used_ids: set[int] = set()
+    generated_id = 1
+
+    for key, value in source_servers.items():
+        if not isinstance(value, dict) or "host" not in value:
+            continue
+
+        candidate = value.get("id", key)
+        try:
+            server_id = int(candidate)
+            if server_id <= 0 or server_id in used_ids:
+                raise ValueError
+        except (TypeError, ValueError):
+            while generated_id in used_ids:
+                generated_id += 1
+            server_id = generated_id
+            generated_id += 1
+
+        used_ids.add(server_id)
+        created_time = int(value.get("created_time", now) or now)
+        servers[server_id] = {
+            "id": server_id,
+            "name": str(value.get("name", key)),
+            "host": str(value["host"]),
+            "created_time": created_time,
+            "last_success_time": value.get("last_success_time", created_time),
+            "last_failed_time": value.get("last_failed_time"),
+            "failed_count": int(value.get("failed_count", 0) or 0),
+        }
+
+    max_server_id = max(used_ids, default=0)
+    next_id = max(next_id, max_server_id + 1)
+
+    trends: dict[int, list[dict[str, int]]] = {}
+    for key, value in source_trends.items():
+        try:
+            server_id = int(key)
+        except (TypeError, ValueError):
+            continue
+        if server_id not in servers or not isinstance(value, dict):
+            continue
+        history = value.get("history", [])
+        if isinstance(history, list):
+            trends.setdefault(server_id, []).extend(history)
+
+    if old_trend and old_trend.get("server_id") is not None:
+        try:
+            server_id = int(old_trend["server_id"])
+        except (TypeError, ValueError):
+            server_id = 0
+        history = old_trend.get("history", [])
+        if server_id in servers and isinstance(history, list):
+            trends.setdefault(server_id, []).extend(history)
+
+    normalized_trends: dict[int, list[dict[str, int]]] = {}
+    for server_id, history in trends.items():
+        points: list[dict[str, int]] = []
+        for point in history:
+            if not isinstance(point, dict):
+                continue
+            try:
+                timestamp = int(point.get("ts", 0) or 0)
+                count = max(0, int(point.get("count", 0) or 0))
+            except (TypeError, ValueError):
+                continue
+            if timestamp > 0:
+                points.append({"ts": timestamp, "count": count})
+        normalized_trends[server_id] = points
+
+    return {
+        "scope_id": scope_id,
+        "next_id": next_id,
+        "last_cleanup": last_cleanup,
+        "servers": servers,
+        "trends": normalized_trends,
+    }
+
+
+def _read_legacy_json_files(data_dir: Path, now: int) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for path in sorted(data_dir.glob("*.json")):
+        if not _is_primary_json(path):
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            normalized.append(
+                _normalize_legacy_data(raw, scope_id=path.stem, now=now)
+            )
+        except (OSError, json.JSONDecodeError, LegacyMigrationError) as exc:
+            raise LegacyMigrationError(f"旧数据导入失败: {path.name}: {exc}") from exc
+    return normalized
+
+
+class McDatabase:
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._connection: aiosqlite.Connection | None = None
+        self._operation_lock = asyncio.Lock()
+
+    @classmethod
+    async def open_or_migrate(
+        cls,
+        data_dir: Path,
+        *,
+        now: int | None = None,
+    ) -> McDatabase:
+        data_dir = Path(data_dir)
+        data_dir.mkdir(parents=True, exist_ok=True)
+        database_path = data_dir / DATABASE_FILENAME
+
+        if database_path.exists():
+            database = cls(database_path)
+            await database.initialize()
+            return database
+
+        migration_time = int(now if now is not None else time.time())
+        legacy_data = await asyncio.to_thread(
+            _read_legacy_json_files,
+            data_dir,
+            migration_time,
+        )
+        temporary_path = database_path.with_suffix(database_path.suffix + ".importing")
+        await asyncio.to_thread(temporary_path.unlink, missing_ok=True)
+
+        temporary_database = cls(temporary_path)
+        try:
+            await temporary_database.initialize(use_wal=False)
+            await temporary_database.import_legacy_data(
+                legacy_data,
+                now=migration_time,
+            )
+            await temporary_database.close()
+            await asyncio.to_thread(os.replace, temporary_path, database_path)
+        except Exception:
+            await temporary_database.close()
+            await asyncio.to_thread(temporary_path.unlink, missing_ok=True)
+            raise
+
+        database = cls(database_path)
+        await database.initialize()
+        return database
+
+    @property
+    def connection(self) -> aiosqlite.Connection:
+        if self._connection is None:
+            raise RuntimeError("数据库尚未初始化")
+        return self._connection
+
+    async def initialize(self, *, use_wal: bool = True) -> None:
+        if self._connection is not None:
+            return
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        connection = await aiosqlite.connect(self.path)
+        connection.row_factory = aiosqlite.Row
+        self._connection = connection
+
+        await connection.execute("PRAGMA foreign_keys = ON")
+        await connection.execute("PRAGMA busy_timeout = 5000")
+        await connection.execute(
+            f"PRAGMA journal_mode = {'WAL' if use_wal else 'DELETE'}"
+        )
+        await connection.execute("PRAGMA synchronous = NORMAL")
+
+        current_version = int(
+            (await (await connection.execute("PRAGMA user_version")).fetchone())[0]
+        )
+        if current_version > SCHEMA_VERSION:
+            await self.close()
+            raise RuntimeError(
+                f"数据库版本 {current_version} 高于插件支持版本 {SCHEMA_VERSION}"
+            )
+
+        await connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            ) WITHOUT ROWID;
+
+            CREATE TABLE IF NOT EXISTS scopes (
+                scope_id TEXT PRIMARY KEY,
+                next_id INTEGER NOT NULL DEFAULT 1 CHECK (next_id >= 1),
+                last_cleanup INTEGER
+            ) WITHOUT ROWID;
+
+            CREATE TABLE IF NOT EXISTS servers (
+                scope_id TEXT NOT NULL,
+                server_id INTEGER NOT NULL CHECK (server_id > 0),
+                name TEXT NOT NULL,
+                host TEXT NOT NULL,
+                created_time INTEGER NOT NULL,
+                last_success_time INTEGER,
+                last_failed_time INTEGER,
+                failed_count INTEGER NOT NULL DEFAULT 0 CHECK (failed_count >= 0),
+                PRIMARY KEY (scope_id, server_id),
+                UNIQUE (scope_id, name),
+                FOREIGN KEY (scope_id) REFERENCES scopes(scope_id) ON DELETE CASCADE
+            ) WITHOUT ROWID;
+
+            CREATE INDEX IF NOT EXISTS idx_servers_host ON servers(host);
+
+            CREATE TABLE IF NOT EXISTS trend_points (
+                scope_id TEXT NOT NULL,
+                server_id INTEGER NOT NULL,
+                bucket_start INTEGER NOT NULL,
+                bucket_minutes INTEGER NOT NULL CHECK (bucket_minutes IN (10, 30, 60)),
+                max_online INTEGER NOT NULL CHECK (max_online >= 0),
+                sample_count INTEGER NOT NULL DEFAULT 1 CHECK (sample_count > 0),
+                PRIMARY KEY (scope_id, server_id, bucket_start),
+                FOREIGN KEY (scope_id, server_id)
+                    REFERENCES servers(scope_id, server_id) ON DELETE CASCADE
+            ) WITHOUT ROWID;
+
+            CREATE INDEX IF NOT EXISTS idx_trend_time
+                ON trend_points(scope_id, server_id, bucket_start);
+            """
+        )
+        await connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        await connection.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+            (str(SCHEMA_VERSION),),
+        )
+        await connection.commit()
+
+    async def close(self) -> None:
+        if self._connection is None:
+            return
+        connection = self._connection
+        self._connection = None
+        await connection.close()
+
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+        async with self._operation_lock:
+            connection = self.connection
+            await connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield connection
+            except Exception:
+                await connection.rollback()
+                raise
+            else:
+                await connection.commit()
+
+    async def import_legacy_data(
+        self,
+        scopes: Sequence[dict[str, Any]],
+        *,
+        now: int,
+    ) -> None:
+        async with self._transaction() as connection:
+            for scope in scopes:
+                scope_id = str(scope["scope_id"])
+                await connection.execute(
+                    """
+                    INSERT INTO scopes(scope_id, next_id, last_cleanup)
+                    VALUES(?, ?, ?)
+                    ON CONFLICT(scope_id) DO UPDATE SET
+                        next_id = MAX(scopes.next_id, excluded.next_id),
+                        last_cleanup = excluded.last_cleanup
+                    """,
+                    (scope_id, int(scope["next_id"]), scope.get("last_cleanup")),
+                )
+
+                for server_id, server in scope["servers"].items():
+                    await connection.execute(
+                        """
+                        INSERT INTO servers(
+                            scope_id, server_id, name, host, created_time,
+                            last_success_time, last_failed_time, failed_count
+                        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(scope_id, server_id) DO UPDATE SET
+                            name = excluded.name,
+                            host = excluded.host,
+                            created_time = excluded.created_time,
+                            last_success_time = excluded.last_success_time,
+                            last_failed_time = excluded.last_failed_time,
+                            failed_count = excluded.failed_count
+                        """,
+                        (
+                            scope_id,
+                            int(server_id),
+                            server["name"],
+                            server["host"],
+                            int(server["created_time"]),
+                            server.get("last_success_time"),
+                            server.get("last_failed_time"),
+                            int(server.get("failed_count", 0)),
+                        ),
+                    )
+
+                for server_id, history in scope["trends"].items():
+                    for point in history:
+                        timestamp = int(point["ts"])
+                        resolution = resolution_for_timestamp(timestamp, now)
+                        await self._upsert_point(
+                            connection,
+                            scope_id=scope_id,
+                            server_id=int(server_id),
+                            timestamp=timestamp,
+                            count=int(point["count"]),
+                            resolution_minutes=resolution,
+                        )
+
+            await connection.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('legacy_imported_at', ?)",
+                (str(now),),
+            )
+
+    async def _ensure_scope(
+        self,
+        connection: aiosqlite.Connection,
+        scope_id: str,
+    ) -> None:
+        await connection.execute(
+            "INSERT OR IGNORE INTO scopes(scope_id, next_id) VALUES(?, 1)",
+            (scope_id,),
+        )
+
+    async def get_all_servers(self, scope_id: str) -> dict[str, dict[str, Any]]:
+        async with self._operation_lock:
+            cursor = await self.connection.execute(
+                "SELECT * FROM servers WHERE scope_id = ? ORDER BY server_id",
+                (scope_id,),
+            )
+            rows = await cursor.fetchall()
+        return {str(row["server_id"]): _server_to_dict(row) for row in rows}
+
+    async def get_all_server_targets(self) -> list[dict[str, Any]]:
+        async with self._operation_lock:
+            cursor = await self.connection.execute(
+                "SELECT * FROM servers ORDER BY scope_id, server_id"
+            )
+            rows = await cursor.fetchall()
+        return [
+            {"scope_id": row["scope_id"], **_server_to_dict(row)}
+            for row in rows
+        ]
+
+    async def get_server(
+        self,
+        scope_id: str,
+        identifier: str,
+    ) -> dict[str, Any] | None:
+        identifier = str(identifier)
+        async with self._operation_lock:
+            if identifier.isdigit():
+                cursor = await self.connection.execute(
+                    "SELECT * FROM servers WHERE scope_id = ? AND server_id = ?",
+                    (scope_id, int(identifier)),
+                )
+                row = await cursor.fetchone()
+                if row is not None:
+                    return _server_to_dict(row)
+
+            cursor = await self.connection.execute(
+                "SELECT * FROM servers WHERE scope_id = ? AND name = ?",
+                (scope_id, identifier),
+            )
+            row = await cursor.fetchone()
+        return _server_to_dict(row) if row is not None else None
+
+    async def find_server_by_host(
+        self,
+        scope_id: str,
+        host: str,
+    ) -> dict[str, Any] | None:
+        async with self._operation_lock:
+            cursor = await self.connection.execute(
+                "SELECT * FROM servers WHERE scope_id = ? AND host = ? LIMIT 1",
+                (scope_id, host),
+            )
+            row = await cursor.fetchone()
+        return _server_to_dict(row) if row is not None else None
+
+    async def add_server(self, scope_id: str, name: str, host: str) -> dict[str, Any] | None:
+        now = int(time.time())
+        try:
+            async with self._transaction() as connection:
+                await self._ensure_scope(connection, scope_id)
+                cursor = await connection.execute(
+                    "SELECT next_id FROM scopes WHERE scope_id = ?",
+                    (scope_id,),
+                )
+                row = await cursor.fetchone()
+                server_id = int(row["next_id"])
+                await connection.execute(
+                    """
+                    INSERT INTO servers(
+                        scope_id, server_id, name, host, created_time,
+                        last_success_time, failed_count
+                    ) VALUES(?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    (scope_id, server_id, name, host, now, now),
+                )
+                await connection.execute(
+                    "UPDATE scopes SET next_id = ? WHERE scope_id = ?",
+                    (server_id + 1, scope_id),
+                )
+        except aiosqlite.IntegrityError:
+            return None
+        return await self.get_server(scope_id, str(server_id))
+
+    async def delete_server(self, scope_id: str, identifier: str) -> dict[str, Any] | None:
+        server = await self.get_server(scope_id, identifier)
+        if server is None:
+            return None
+        async with self._transaction() as connection:
+            await connection.execute(
+                "DELETE FROM servers WHERE scope_id = ? AND server_id = ?",
+                (scope_id, int(server["id"])),
+            )
+        return server
+
+    async def update_server(
+        self,
+        scope_id: str,
+        identifier: str,
+        new_name: str | None = None,
+        new_host: str | None = None,
+    ) -> dict[str, Any] | None:
+        server = await self.get_server(scope_id, identifier)
+        if server is None:
+            return None
+        name = new_name if new_name is not None else server["name"]
+        host = new_host if new_host is not None else server["host"]
+        try:
+            async with self._transaction() as connection:
+                await connection.execute(
+                    """
+                    UPDATE servers SET name = ?, host = ?
+                    WHERE scope_id = ? AND server_id = ?
+                    """,
+                    (name, host, scope_id, int(server["id"])),
+                )
+        except aiosqlite.IntegrityError:
+            return None
+        return await self.get_server(scope_id, str(server["id"]))
+
+    async def update_server_status(
+        self,
+        scope_id: str,
+        identifier: str,
+        success: bool,
+        *,
+        now: int | None = None,
+    ) -> bool:
+        server = await self.get_server(scope_id, identifier)
+        if server is None:
+            return False
+        timestamp = int(now if now is not None else time.time())
+        async with self._transaction() as connection:
+            if success:
+                await connection.execute(
+                    """
+                    UPDATE servers
+                    SET last_success_time = ?, failed_count = 0
+                    WHERE scope_id = ? AND server_id = ?
+                    """,
+                    (timestamp, scope_id, int(server["id"])),
+                )
+            else:
+                await connection.execute(
+                    """
+                    UPDATE servers
+                    SET last_failed_time = ?, failed_count = failed_count + 1
+                    WHERE scope_id = ? AND server_id = ?
+                    """,
+                    (timestamp, scope_id, int(server["id"])),
+                )
+        return True
+
+    async def _upsert_point(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        scope_id: str,
+        server_id: int,
+        timestamp: int,
+        count: int,
+        resolution_minutes: int = TEN_MINUTES,
+        sample_count: int = 1,
+    ) -> None:
+        start = bucket_start(timestamp, resolution_minutes)
+        await connection.execute(
+            """
+            INSERT INTO trend_points(
+                scope_id, server_id, bucket_start, bucket_minutes,
+                max_online, sample_count
+            ) VALUES(?, ?, ?, ?, ?, ?)
+            ON CONFLICT(scope_id, server_id, bucket_start) DO UPDATE SET
+                bucket_minutes = excluded.bucket_minutes,
+                max_online = MAX(trend_points.max_online, excluded.max_online),
+                sample_count = trend_points.sample_count + excluded.sample_count
+            """,
+            (
+                scope_id,
+                int(server_id),
+                start,
+                resolution_minutes,
+                max(0, int(count)),
+                max(1, int(sample_count)),
+            ),
+        )
+
+    async def record_sample(
+        self,
+        scope_id: str,
+        server_id: int | str,
+        timestamp: int,
+        count: int,
+    ) -> None:
+        async with self._transaction() as connection:
+            await self._upsert_point(
+                connection,
+                scope_id=scope_id,
+                server_id=int(server_id),
+                timestamp=int(timestamp),
+                count=int(count),
+            )
+
+    async def record_samples(
+        self,
+        samples: Iterable[tuple[str, int | str, int, int]],
+    ) -> None:
+        async with self._transaction() as connection:
+            for scope_id, server_id, timestamp, count in samples:
+                await self._upsert_point(
+                    connection,
+                    scope_id=scope_id,
+                    server_id=int(server_id),
+                    timestamp=int(timestamp),
+                    count=int(count),
+                )
+
+    async def _rollup(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        source_minutes: Sequence[int],
+        target_minutes: int,
+        before: int,
+    ) -> None:
+        placeholders = ",".join("?" for _ in source_minutes)
+        target_seconds = target_minutes * 60
+        cursor = await connection.execute(
+            f"""
+            SELECT
+                scope_id,
+                server_id,
+                (bucket_start / ?) * ? AS target_start,
+                MAX(max_online) AS max_online,
+                SUM(sample_count) AS sample_count
+            FROM trend_points
+            WHERE bucket_minutes IN ({placeholders}) AND bucket_start < ?
+            GROUP BY scope_id, server_id, target_start
+            """,
+            (target_seconds, target_seconds, *source_minutes, before),
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return
+
+        await connection.execute(
+            f"""
+            DELETE FROM trend_points
+            WHERE bucket_minutes IN ({placeholders}) AND bucket_start < ?
+            """,
+            (*source_minutes, before),
+        )
+        for row in rows:
+            await self._upsert_point(
+                connection,
+                scope_id=row["scope_id"],
+                server_id=int(row["server_id"]),
+                timestamp=int(row["target_start"]),
+                count=int(row["max_online"]),
+                resolution_minutes=target_minutes,
+                sample_count=int(row["sample_count"]),
+            )
+
+    async def compact(self, *, now: int | None = None) -> None:
+        timestamp = int(now if now is not None else time.time())
+        thirty_cutoff = bucket_start(timestamp - DAY_SECONDS, THIRTY_MINUTES)
+        sixty_cutoff = bucket_start(timestamp - WEEK_SECONDS, SIXTY_MINUTES)
+        async with self._transaction() as connection:
+            await self._rollup(
+                connection,
+                source_minutes=(TEN_MINUTES,),
+                target_minutes=THIRTY_MINUTES,
+                before=thirty_cutoff,
+            )
+            await self._rollup(
+                connection,
+                source_minutes=(TEN_MINUTES, THIRTY_MINUTES),
+                target_minutes=SIXTY_MINUTES,
+                before=sixty_cutoff,
+            )
+            await connection.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('last_compaction_at', ?)",
+                (str(timestamp),),
+            )
+
+    async def get_meta(self, key: str) -> str | None:
+        async with self._operation_lock:
+            cursor = await self.connection.execute(
+                "SELECT value FROM meta WHERE key = ?",
+                (key,),
+            )
+            row = await cursor.fetchone()
+        return row["value"] if row is not None else None
+
+    async def get_trend_points(
+        self,
+        scope_id: str,
+        server_id: int | str,
+        start_time: int,
+        end_time: int,
+        *,
+        margin_seconds: int = 60 * 60,
+    ) -> list[TrendPoint]:
+        async with self._operation_lock:
+            cursor = await self.connection.execute(
+                """
+                SELECT bucket_start, bucket_minutes, max_online, sample_count
+                FROM trend_points
+                WHERE scope_id = ? AND server_id = ?
+                  AND bucket_start >= ? AND bucket_start <= ?
+                ORDER BY bucket_start
+                """,
+                (
+                    scope_id,
+                    int(server_id),
+                    int(start_time) - max(0, int(margin_seconds)),
+                    int(end_time) + max(0, int(margin_seconds)),
+                ),
+            )
+            rows = await cursor.fetchall()
+        return [
+            TrendPoint(
+                timestamp=int(row["bucket_start"])
+                + int(row["bucket_minutes"]) * 30,
+                count=int(row["max_online"]),
+                resolution_minutes=int(row["bucket_minutes"]),
+                sample_count=int(row["sample_count"]),
+            )
+            for row in rows
+        ]
+
+    async def cleanup_stale_servers(
+        self,
+        scope_id: str,
+        *,
+        now: int | None = None,
+        days: int = AUTO_CLEANUP_DAYS,
+    ) -> list[dict[str, Any]]:
+        timestamp = int(now if now is not None else time.time())
+        cutoff = timestamp - int(days) * DAY_SECONDS
+        async with self._transaction() as connection:
+            cursor = await connection.execute(
+                """
+                SELECT s.*,
+                    MAX(
+                        COALESCE(s.last_success_time, 0),
+                        COALESCE((
+                            SELECT MAX(t.bucket_start)
+                            FROM trend_points t
+                            WHERE t.scope_id = s.scope_id
+                              AND t.server_id = s.server_id
+                        ), 0)
+                    ) AS effective_last_success
+                FROM servers s
+                WHERE s.scope_id = ?
+                """,
+                (scope_id,),
+            )
+            rows = await cursor.fetchall()
+            stale = [row for row in rows if int(row["effective_last_success"]) < cutoff]
+            for row in stale:
+                await connection.execute(
+                    "DELETE FROM servers WHERE scope_id = ? AND server_id = ?",
+                    (scope_id, int(row["server_id"])),
+                )
+            if stale:
+                await connection.execute(
+                    "UPDATE scopes SET last_cleanup = ? WHERE scope_id = ?",
+                    (timestamp, scope_id),
+                )
+
+        return [_server_to_dict(row) for row in stale]

@@ -1,0 +1,268 @@
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from script.database import (
+    DATABASE_FILENAME,
+    DAY_SECONDS,
+    LegacyMigrationError,
+    McDatabase,
+    SIXTY_MINUTES,
+    TEN_MINUTES,
+    THIRTY_MINUTES,
+)
+
+
+class DatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.temp_dir.name)
+        self.database: McDatabase | None = None
+
+    async def asyncTearDown(self):
+        if self.database is not None:
+            await self.database.close()
+        self.temp_dir.cleanup()
+
+    async def open_database(self, *, now: int = 2_000_000_000) -> McDatabase:
+        self.database = await McDatabase.open_or_migrate(self.data_dir, now=now)
+        return self.database
+
+    async def test_crud_status_and_cascade_delete(self):
+        database = await self.open_database()
+        first = await database.add_server("100", "一号服", "one.example.com")
+        second = await database.add_server("100", "二号服", "two.example.com")
+
+        self.assertEqual(first["id"], 1)
+        self.assertEqual(second["id"], 2)
+        self.assertIsNone(await database.add_server("100", "一号服", "dup.example.com"))
+
+        updated = await database.update_server(
+            "100",
+            "1",
+            new_name="主服",
+            new_host="main.example.com",
+        )
+        self.assertEqual(updated["name"], "主服")
+        self.assertEqual(updated["host"], "main.example.com")
+
+        await database.update_server_status("100", "1", False, now=100)
+        await database.update_server_status("100", "1", True, now=200)
+        current = await database.get_server("100", "主服")
+        self.assertEqual(current["last_failed_time"], 100)
+        self.assertEqual(current["last_success_time"], 200)
+        self.assertEqual(current["failed_count"], 0)
+
+        await database.record_sample("100", 1, 600, 4)
+        deleted = await database.delete_server("100", "1")
+        self.assertEqual(deleted["name"], "主服")
+        self.assertEqual(
+            await database.get_trend_points("100", 1, 0, 1200),
+            [],
+        )
+        self.assertEqual(list((await database.get_all_servers("100")).keys()), ["2"])
+
+    async def test_concurrent_samples_keep_bucket_maximum_and_count(self):
+        database = await self.open_database()
+        server = await database.add_server("100", "主服", "main.example.com")
+        bucket = 12_000
+
+        await asyncio.gather(
+            *(
+                database.record_sample("100", server["id"], bucket + offset, count)
+                for offset, count in enumerate(range(1, 11))
+            )
+        )
+
+        points = await database.get_trend_points("100", server["id"], bucket, bucket + 600)
+        self.assertEqual(len(points), 1)
+        self.assertEqual(points[0].count, 10)
+        self.assertEqual(points[0].resolution_minutes, TEN_MINUTES)
+        self.assertEqual(points[0].sample_count, 10)
+
+    async def test_compaction_uses_maximum_and_is_idempotent(self):
+        now = 50 * DAY_SECONDS
+        database = await self.open_database(now=now)
+        server = await database.add_server("100", "主服", "main.example.com")
+        server_id = server["id"]
+
+        recent = now - 60 * 60
+        two_days_old = now - 2 * DAY_SECONDS
+        eight_days_old = now - 8 * DAY_SECONDS
+        forty_days_old = now - 40 * DAY_SECONDS
+
+        samples = [
+            ("100", server_id, recent, 2),
+            ("100", server_id, two_days_old, 3),
+            ("100", server_id, two_days_old + 600, 9),
+            ("100", server_id, eight_days_old, 4),
+            ("100", server_id, eight_days_old + 1800, 7),
+            ("100", server_id, forty_days_old, 5),
+        ]
+        await database.record_samples(samples)
+        await database.compact(now=now)
+
+        points = await database.get_trend_points(
+            "100",
+            server_id,
+            forty_days_old - 3600,
+            now,
+        )
+        by_resolution = {
+            TEN_MINUTES: [point for point in points if point.resolution_minutes == TEN_MINUTES],
+            THIRTY_MINUTES: [point for point in points if point.resolution_minutes == THIRTY_MINUTES],
+            SIXTY_MINUTES: [point for point in points if point.resolution_minutes == SIXTY_MINUTES],
+        }
+        self.assertEqual([point.count for point in by_resolution[TEN_MINUTES]], [2])
+        self.assertEqual([point.count for point in by_resolution[THIRTY_MINUTES]], [9])
+        self.assertEqual(
+            sorted(point.count for point in by_resolution[SIXTY_MINUTES]),
+            [5, 7],
+        )
+
+        snapshot = points
+        await database.compact(now=now)
+        self.assertEqual(
+            await database.get_trend_points(
+                "100",
+                server_id,
+                forty_days_old - 3600,
+                now,
+            ),
+            snapshot,
+        )
+
+        await database.compact(now=now + 400 * DAY_SECONDS)
+        permanent = await database.get_trend_points(
+            "100",
+            server_id,
+            forty_days_old - 3600,
+            forty_days_old + 3600,
+        )
+        self.assertEqual(len(permanent), 1)
+        self.assertEqual(permanent[0].resolution_minutes, SIXTY_MINUTES)
+
+    async def test_imports_current_old_and_single_trend_formats_once(self):
+        now = 2_000_000_000
+        current_path = self.data_dir / "100.json"
+        current_data = {
+            "version": "2.3",
+            "next_id": 12,
+            "last_cleanup": now - 100,
+            "servers": {
+                "9": {
+                    "id": 9,
+                    "name": "九号服",
+                    "host": "nine.example.com",
+                    "created_time": now - 1000,
+                    "last_success_time": now - 100,
+                    "last_failed_time": None,
+                    "failed_count": 0,
+                }
+            },
+            "trends": {
+                "9": {
+                    "history": [
+                        {"ts": now - 3000, "count": 3},
+                        {"ts": now - 2940, "count": 8},
+                    ]
+                }
+            },
+        }
+        current_text = json.dumps(current_data, ensure_ascii=False)
+        current_path.write_text(current_text, encoding="utf-8")
+
+        (self.data_dir / "200.json").write_text(
+            json.dumps(
+                {"旧服": {"name": "旧服", "host": "old.example.com"}},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (self.data_dir / "300.json").write_text(
+            json.dumps(
+                {
+                    "version": "2.2",
+                    "servers": {
+                        "3": {"id": 3, "name": "三号服", "host": "three.example.com"}
+                    },
+                    "trend": {
+                        "server_id": "3",
+                        "history": [{"ts": now - 2 * DAY_SECONDS, "count": 6}],
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (self.data_dir / "100.invalid-20260101.json").write_text("{", encoding="utf-8")
+
+        database = await self.open_database(now=now)
+        self.assertTrue((self.data_dir / DATABASE_FILENAME).exists())
+        self.assertEqual(current_path.read_text(encoding="utf-8"), current_text)
+        self.assertEqual((await database.get_server("100", "9"))["name"], "九号服")
+        self.assertEqual((await database.get_server("200", "1"))["name"], "旧服")
+        self.assertEqual((await database.get_server("300", "3"))["name"], "三号服")
+
+        points = await database.get_trend_points("100", 9, now - 4000, now)
+        self.assertEqual(len(points), 1)
+        self.assertEqual(points[0].count, 8)
+        self.assertEqual(points[0].resolution_minutes, TEN_MINUTES)
+
+        old_points = await database.get_trend_points(
+            "300",
+            3,
+            now - 3 * DAY_SECONDS,
+            now,
+        )
+        self.assertEqual(old_points[0].resolution_minutes, THIRTY_MINUTES)
+        self.assertIsNotNone(await database.get_meta("legacy_imported_at"))
+
+        added = await database.add_server("100", "十二号服", "twelve.example.com")
+        self.assertEqual(added["id"], 12)
+        await database.close()
+        self.database = None
+
+        current_data["servers"]["10"] = {
+            "id": 10,
+            "name": "不应再次导入",
+            "host": "skip.example.com",
+        }
+        current_path.write_text(json.dumps(current_data), encoding="utf-8")
+        database = await self.open_database(now=now + 1)
+        self.assertIsNone(await database.get_server("100", "10"))
+
+    async def test_corrupt_primary_json_leaves_no_database(self):
+        broken = self.data_dir / "100.json"
+        broken.write_text("{not-json", encoding="utf-8")
+
+        with self.assertRaises(LegacyMigrationError):
+            await McDatabase.open_or_migrate(self.data_dir, now=2_000_000_000)
+
+        self.assertEqual(broken.read_text(encoding="utf-8"), "{not-json")
+        self.assertFalse((self.data_dir / DATABASE_FILENAME).exists())
+        self.assertFalse(
+            (self.data_dir / f"{DATABASE_FILENAME}.importing").exists()
+        )
+
+    async def test_cleanup_uses_recent_trend_as_success(self):
+        now = 100 * DAY_SECONDS
+        database = await self.open_database(now=now)
+        stale = await database.add_server("100", "失联服", "stale.example.com")
+        active = await database.add_server("100", "活跃服", "active.example.com")
+
+        async with database._transaction() as connection:
+            await connection.execute(
+                "UPDATE servers SET last_success_time = 0 WHERE scope_id = '100'"
+            )
+        await database.record_sample("100", active["id"], now - DAY_SECONDS, 2)
+
+        deleted = await database.cleanup_stale_servers("100", now=now)
+        self.assertEqual([server["id"] for server in deleted], [stale["id"]])
+        self.assertIsNotNone(await database.get_server("100", str(active["id"])))
+
+
+if __name__ == "__main__":
+    unittest.main()
