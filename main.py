@@ -71,45 +71,57 @@ class MyPlugin(Star):
         self._query_semaphore: asyncio.Semaphore | None = None
         self._last_compaction_hour: int | None = None
         self._resolved_scope_ids: set[str] = set()
+        self._lifecycle_lock = asyncio.Lock()
 
     async def initialize(self) -> None:
-        if self._database is not None:
-            return
+        async with self._lifecycle_lock:
+            if self._database is not None:
+                return
 
-        data_dir = StarTools.get_data_dir(PLUGIN_DATA_NAME)
-        try:
-            self._database = await McDatabase.open_or_migrate(data_dir)
-        except Exception:
-            logger.exception("SQLite 初始化或旧 JSON 迁移失败，插件无法启动")
-            raise
+            data_dir = StarTools.get_data_dir(PLUGIN_DATA_NAME)
+            try:
+                database = await McDatabase.open_or_migrate(data_dir)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("SQLite 初始化或旧 JSON 迁移失败，插件无法启动")
+                raise
 
-        self._sampling_lock = asyncio.Lock()
-        self._query_semaphore = asyncio.Semaphore(MAX_QUERY_CONCURRENCY)
-        self._last_compaction_hour = None
-        self._resolved_scope_ids.clear()
-        self._trend_task = asyncio.create_task(
-            self._sampling_loop(),
-            name="astrbot-mcgetter-sampling",
-        )
-        logger.info("MCGetter SQLite 初始化完成，分钟采样任务已启动")
+            try:
+                self._sampling_lock = asyncio.Lock()
+                self._query_semaphore = asyncio.Semaphore(MAX_QUERY_CONCURRENCY)
+                self._last_compaction_hour = None
+                self._resolved_scope_ids.clear()
+                self._database = database
+                self._trend_task = asyncio.create_task(
+                    self._sampling_loop(),
+                    name="astrbot-mcgetter-sampling",
+                )
+            except BaseException:
+                self._database = None
+                await asyncio.shield(database.close())
+                raise
+            logger.info("MCGetter SQLite 初始化完成，分钟采样任务已启动")
 
     async def terminate(self) -> None:
-        task = self._trend_task
-        self._trend_task = None
-        if task is not None:
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            except Exception as exc:
-                logger.warning("停止分钟采样任务时发生异常: %s", exc)
+        async with self._lifecycle_lock:
+            task = self._trend_task
+            self._trend_task = None
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    logger.warning("停止分钟采样任务时发生异常: %s", exc)
 
-        database = self._database
-        self._database = None
-        if database is not None:
-            await database.close()
-        logger.info("MCGetter 后台任务和 SQLite 连接已关闭")
+            database = self._database
+            self._database = None
+            if database is not None:
+                await database.close()
+            self._resolved_scope_ids.clear()
+            logger.info("MCGetter 后台任务和 SQLite 连接已关闭")
 
     @property
     def database(self) -> McDatabase:

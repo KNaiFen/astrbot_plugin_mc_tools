@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import aiosqlite
 
@@ -162,6 +163,52 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         server = await database.add_server("active", "可用服", "active.example.com")
         self.assertEqual(server["id"], 1)
         self.assertEqual(await database.get_all_servers("cancelled"), {})
+
+    async def test_cancellation_during_commit_rolls_back_before_next_write(self):
+        database = await self.open_database()
+        commit_started = asyncio.Event()
+        never_release = asyncio.Event()
+
+        async def blocked_commit():
+            commit_started.set()
+            await never_release.wait()
+
+        with patch.object(database.connection, "commit", side_effect=blocked_commit):
+            task = asyncio.create_task(
+                database.add_server("cancelled", "未提交服", "cancelled.example.com")
+            )
+            await asyncio.wait_for(commit_started.wait(), timeout=1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        server = await database.add_server("active", "可用服", "active.example.com")
+        self.assertEqual(server["id"], 1)
+        self.assertEqual(await database.get_all_servers("cancelled"), {})
+
+    async def test_close_waits_for_inflight_transaction(self):
+        database = await self.open_database()
+        transaction_started = asyncio.Event()
+        release_transaction = asyncio.Event()
+
+        async def hold_transaction():
+            async with database._transaction() as connection:
+                await connection.execute(
+                    "INSERT INTO scopes(scope_id, next_id) VALUES('active', 1)"
+                )
+                transaction_started.set()
+                await release_transaction.wait()
+
+        writer = asyncio.create_task(hold_transaction())
+        await asyncio.wait_for(transaction_started.wait(), timeout=1)
+        closer = asyncio.create_task(database.close())
+        await asyncio.sleep(0)
+        self.assertFalse(closer.done())
+
+        release_transaction.set()
+        await writer
+        await closer
+        self.database = None
 
     async def test_initialize_failure_closes_connection(self):
         path = self.data_dir / DATABASE_FILENAME
@@ -334,9 +381,108 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(broken.read_text(encoding="utf-8"), "{not-json")
         self.assertFalse((self.data_dir / DATABASE_FILENAME).exists())
-        self.assertFalse(
-            (self.data_dir / f"{DATABASE_FILENAME}.importing").exists()
+        self.assertEqual(
+            list(self.data_dir.glob(f"{DATABASE_FILENAME}.importing*")),
+            [],
         )
+
+    async def test_invalid_legacy_fields_abort_entire_migration(self):
+        (self.data_dir / "100.json").write_text(
+            json.dumps(
+                {
+                    "version": "2.3",
+                    "servers": {
+                        "1": {"id": 1, "name": "缺地址服"},
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(LegacyMigrationError, r"host 缺失"):
+            await McDatabase.open_or_migrate(self.data_dir)
+
+        self.assertFalse((self.data_dir / DATABASE_FILENAME).exists())
+        self.assertEqual(
+            list(self.data_dir.glob(f"{DATABASE_FILENAME}.importing*")),
+            [],
+        )
+
+    async def test_invalid_trend_point_and_future_version_are_rejected(self):
+        invalid_trend = {
+            "version": "2.3",
+            "servers": {
+                "1": {"id": 1, "name": "主服", "host": "main.example.com"},
+            },
+            "trends": {"1": {"history": [{"ts": "bad", "count": 2}]}},
+        }
+        path = self.data_dir / "100.json"
+        path.write_text(json.dumps(invalid_trend), encoding="utf-8")
+
+        with self.assertRaisesRegex(LegacyMigrationError, r"history\[0\]\.ts"):
+            await McDatabase.open_or_migrate(self.data_dir)
+
+        invalid_trend["version"] = "3.0"
+        invalid_trend["trends"] = {}
+        path.write_text(json.dumps(invalid_trend), encoding="utf-8")
+        with self.assertRaisesRegex(LegacyMigrationError, r"不支持的数据版本"):
+            await McDatabase.open_or_migrate(self.data_dir)
+
+        self.assertFalse((self.data_dir / DATABASE_FILENAME).exists())
+
+    async def test_cancelled_first_migration_removes_unique_temporary_database(self):
+        (self.data_dir / "100.json").write_text(
+            json.dumps(
+                {"服务器": {"name": "服务器", "host": "main.example.com"}},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        import_started = asyncio.Event()
+        never_release = asyncio.Event()
+
+        async def blocked_import(_database, _legacy_data, *, now):
+            del now
+            import_started.set()
+            await never_release.wait()
+
+        with patch.object(McDatabase, "import_legacy_data", blocked_import):
+            task = asyncio.create_task(McDatabase.open_or_migrate(self.data_dir))
+            await asyncio.wait_for(import_started.wait(), timeout=1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.assertFalse((self.data_dir / DATABASE_FILENAME).exists())
+        self.assertEqual(
+            list(self.data_dir.glob(f"{DATABASE_FILENAME}.importing*")),
+            [],
+        )
+
+    async def test_concurrent_first_open_builds_one_complete_database(self):
+        (self.data_dir / "100.json").write_text(
+            json.dumps(
+                {"服务器": {"name": "服务器", "host": "main.example.com"}},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        first, second = await asyncio.gather(
+            McDatabase.open_or_migrate(self.data_dir),
+            McDatabase.open_or_migrate(self.data_dir),
+        )
+        try:
+            self.assertEqual((await first.get_server("100", "1"))["name"], "服务器")
+            self.assertEqual((await second.get_server("100", "1"))["name"], "服务器")
+            self.assertEqual(
+                list(self.data_dir.glob(f"{DATABASE_FILENAME}.importing*")),
+                [],
+            )
+        finally:
+            await first.close()
+            await second.close()
 
     async def test_migration_preserves_empty_scope_dot_json(self):
         (self.data_dir / ".json").write_text(

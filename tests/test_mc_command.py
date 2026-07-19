@@ -582,6 +582,30 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(plugin._trend_task)
         self.assertIsNone(plugin._database)
 
+    async def test_concurrent_initialize_creates_only_one_database_and_task(self):
+        database = make_database_mock()
+        started = asyncio.Event()
+
+        async def loop():
+            started.set()
+            await asyncio.Event().wait()
+
+        plugin = MAIN.MyPlugin(None)
+        plugin._sampling_loop = loop
+        with patch.object(
+            MAIN.McDatabase,
+            "open_or_migrate",
+            AsyncMock(return_value=database),
+        ) as open_database:
+            await asyncio.gather(plugin.initialize(), plugin.initialize())
+            await asyncio.wait_for(started.wait(), timeout=1)
+            task = plugin._trend_task
+            await plugin.terminate()
+
+        open_database.assert_awaited_once_with(Path("/tmp/plugin-data"))
+        self.assertIsNotNone(task)
+        database.close.assert_awaited_once_with()
+
 
 class ScopeIdentityTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

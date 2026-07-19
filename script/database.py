@@ -4,7 +4,10 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
+import uuid
+import weakref
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +28,10 @@ WEEK_SECONDS = 7 * DAY_SECONDS
 AUTO_CLEANUP_DAYS = 10
 
 _BACKUP_MARKERS = (".invalid-", ".empty-", ".corrupt-")
+_OPEN_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    dict[str, asyncio.Lock],
+] = weakref.WeakKeyDictionary()
 
 
 class LegacyMigrationError(RuntimeError):
@@ -71,6 +78,34 @@ def _is_primary_json(path: Path) -> bool:
     return not any(marker in path.name for marker in _BACKUP_MARKERS)
 
 
+def _open_lock(path: Path) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    locks = _OPEN_LOCKS.setdefault(loop, {})
+    return locks.setdefault(str(path.resolve()), asyncio.Lock())
+
+
+def _legacy_integer(
+    value: Any,
+    *,
+    field: str,
+    minimum: int | None = None,
+    allow_none: bool = False,
+) -> int | None:
+    if value is None and allow_none:
+        return None
+    if isinstance(value, bool):
+        raise LegacyMigrationError(f"{field} 必须是整数")
+    if isinstance(value, int):
+        result = value
+    elif isinstance(value, str) and re.fullmatch(r"-?\d+", value.strip()):
+        result = int(value)
+    else:
+        raise LegacyMigrationError(f"{field} 必须是整数")
+    if minimum is not None and result < minimum:
+        raise LegacyMigrationError(f"{field} 不能小于 {minimum}")
+    return result
+
+
 def _normalize_legacy_data(
     raw: dict[str, Any],
     *,
@@ -80,12 +115,36 @@ def _normalize_legacy_data(
     if not isinstance(raw, dict):
         raise LegacyMigrationError(f"{scope_id}.json 顶层不是 JSON 对象")
 
-    if isinstance(raw.get("servers"), dict):
-        source_servers = raw.get("servers", {})
-        source_trends = raw.get("trends", {}) if isinstance(raw.get("trends"), dict) else {}
-        old_trend = raw.get("trend") if isinstance(raw.get("trend"), dict) else None
-        next_id = int(raw.get("next_id", 1) or 1)
-        last_cleanup = raw.get("last_cleanup")
+    version = raw.get("version")
+    if version is not None:
+        match = re.fullmatch(r"2\.(\d+)(?:\.\d+)?", str(version).strip())
+        if match is None or int(match.group(1)) > 3:
+            raise LegacyMigrationError(
+                f"{scope_id}.json 使用不支持的数据版本 {version!r}"
+            )
+
+    structured_format = "servers" in raw
+    if structured_format:
+        if not isinstance(raw.get("servers"), dict):
+            raise LegacyMigrationError(f"{scope_id}.json.servers 必须是对象")
+        if "trends" in raw and not isinstance(raw.get("trends"), dict):
+            raise LegacyMigrationError(f"{scope_id}.json.trends 必须是对象")
+        if "trend" in raw and not isinstance(raw.get("trend"), dict):
+            raise LegacyMigrationError(f"{scope_id}.json.trend 必须是对象")
+        source_servers = raw["servers"]
+        source_trends = raw.get("trends", {})
+        old_trend = raw.get("trend")
+        next_id = _legacy_integer(
+            raw.get("next_id", 1),
+            field=f"{scope_id}.json.next_id",
+            minimum=1,
+        )
+        last_cleanup = _legacy_integer(
+            raw.get("last_cleanup"),
+            field=f"{scope_id}.json.last_cleanup",
+            minimum=0,
+            allow_none=True,
+        )
     elif any(
         isinstance(value, dict) and "host" in value
         for value in raw.values()
@@ -106,72 +165,133 @@ def _normalize_legacy_data(
 
     servers: dict[int, dict[str, Any]] = {}
     used_ids: set[int] = set()
+    used_names: set[str] = set()
     generated_id = 1
 
     for key, value in source_servers.items():
-        if not isinstance(value, dict) or "host" not in value:
-            continue
+        field = f"{scope_id}.json.servers[{key!r}]"
+        if not isinstance(value, dict):
+            raise LegacyMigrationError(f"{field} 必须是对象")
+        if "host" not in value:
+            raise LegacyMigrationError(f"{field}.host 缺失")
 
-        candidate = value.get("id", key)
-        try:
-            server_id = int(candidate)
-            if server_id <= 0 or server_id in used_ids:
-                raise ValueError
-        except (TypeError, ValueError):
+        if structured_format:
+            parsed_id = _legacy_integer(
+                value.get("id", key),
+                field=f"{field}.id",
+                minimum=1,
+            )
+            assert parsed_id is not None
+            server_id = parsed_id
+            if server_id in used_ids:
+                raise LegacyMigrationError(f"{field}.id 与其他服务器重复")
+        else:
             while generated_id in used_ids:
                 generated_id += 1
             server_id = generated_id
             generated_id += 1
 
+        name = value.get("name", key)
+        if not isinstance(name, str) or not name.strip():
+            raise LegacyMigrationError(f"{field}.name 必须是非空字符串")
+        name = name.strip()
+        if name in used_names:
+            raise LegacyMigrationError(f"{field}.name 与其他服务器重复")
+        host = value["host"]
+        if not isinstance(host, str) or not host.strip():
+            raise LegacyMigrationError(f"{field}.host 必须是非空字符串")
+
         used_ids.add(server_id)
-        created_time = int(value.get("created_time", now) or now)
+        used_names.add(name)
+        created_time = _legacy_integer(
+            value.get("created_time", now),
+            field=f"{field}.created_time",
+            minimum=0,
+        )
+        assert created_time is not None
+        last_success_time = _legacy_integer(
+            value.get("last_success_time", created_time),
+            field=f"{field}.last_success_time",
+            minimum=0,
+            allow_none=True,
+        )
+        last_failed_time = _legacy_integer(
+            value.get("last_failed_time"),
+            field=f"{field}.last_failed_time",
+            minimum=0,
+            allow_none=True,
+        )
+        failed_count = _legacy_integer(
+            value.get("failed_count", 0),
+            field=f"{field}.failed_count",
+            minimum=0,
+        )
+        assert failed_count is not None
         servers[server_id] = {
             "id": server_id,
-            "name": str(value.get("name", key)),
-            "host": str(value["host"]),
+            "name": name,
+            "host": host.strip(),
             "created_time": created_time,
-            "last_success_time": value.get("last_success_time", created_time),
-            "last_failed_time": value.get("last_failed_time"),
-            "failed_count": int(value.get("failed_count", 0) or 0),
+            "last_success_time": last_success_time,
+            "last_failed_time": last_failed_time,
+            "failed_count": failed_count,
         }
 
+    assert next_id is not None
     max_server_id = max(used_ids, default=0)
     next_id = max(next_id, max_server_id + 1)
 
-    trends: dict[int, list[dict[str, int]]] = {}
-    for key, value in source_trends.items():
-        try:
-            server_id = int(key)
-        except (TypeError, ValueError):
-            continue
-        if server_id not in servers or not isinstance(value, dict):
-            continue
-        history = value.get("history", [])
-        if isinstance(history, list):
-            trends.setdefault(server_id, []).extend(history)
+    trends: dict[int, list[tuple[str, Any]]] = {}
 
-    if old_trend and old_trend.get("server_id") is not None:
-        try:
-            server_id = int(old_trend["server_id"])
-        except (TypeError, ValueError):
-            server_id = 0
-        history = old_trend.get("history", [])
-        if server_id in servers and isinstance(history, list):
-            trends.setdefault(server_id, []).extend(history)
+    def collect_history(server_key: Any, value: Any, *, field: str) -> None:
+        server_id = _legacy_integer(
+            server_key,
+            field=f"{field}.server_id",
+            minimum=1,
+        )
+        assert server_id is not None
+        if server_id not in servers:
+            raise LegacyMigrationError(f"{field} 指向不存在的服务器 {server_id}")
+        if not isinstance(value, dict):
+            raise LegacyMigrationError(f"{field} 必须是对象")
+        history = value.get("history", [])
+        if not isinstance(history, list):
+            raise LegacyMigrationError(f"{field}.history 必须是数组")
+        trends.setdefault(server_id, []).extend(
+            (f"{field}.history[{index}]", point)
+            for index, point in enumerate(history)
+        )
+
+    for key, value in source_trends.items():
+        collect_history(key, value, field=f"{scope_id}.json.trends[{key!r}]")
+
+    if old_trend:
+        if old_trend.get("server_id") is None:
+            raise LegacyMigrationError(f"{scope_id}.json.trend.server_id 缺失")
+        collect_history(
+            old_trend["server_id"],
+            old_trend,
+            field=f"{scope_id}.json.trend",
+        )
 
     normalized_trends: dict[int, list[dict[str, int]]] = {}
     for server_id, history in trends.items():
         points: list[dict[str, int]] = []
-        for point in history:
+        for field, point in history:
             if not isinstance(point, dict):
-                continue
-            try:
-                timestamp = int(point.get("ts", 0) or 0)
-                count = max(0, int(point.get("count", 0) or 0))
-            except (TypeError, ValueError):
-                continue
-            if timestamp > 0:
-                points.append({"ts": timestamp, "count": count})
+                raise LegacyMigrationError(f"{field} 必须是对象")
+            timestamp = _legacy_integer(
+                point.get("ts"),
+                field=f"{field}.ts",
+                minimum=1,
+            )
+            count = _legacy_integer(
+                point.get("count"),
+                field=f"{field}.count",
+                minimum=0,
+            )
+            assert timestamp is not None and count is not None
+            points.append({"ts": timestamp, "count": count})
         normalized_trends[server_id] = points
 
     return {
@@ -193,7 +313,13 @@ def _read_legacy_json_files(data_dir: Path, now: int) -> list[dict[str, Any]]:
             normalized.append(
                 _normalize_legacy_data(raw, scope_id=path.name[:-5], now=now)
             )
-        except (OSError, json.JSONDecodeError, LegacyMigrationError) as exc:
+        except (
+            OSError,
+            json.JSONDecodeError,
+            LegacyMigrationError,
+            TypeError,
+            ValueError,
+        ) as exc:
             raise LegacyMigrationError(f"旧数据导入失败: {path.name}: {exc}") from exc
     return normalized
 
@@ -214,38 +340,54 @@ class McDatabase:
         data_dir = Path(data_dir)
         data_dir.mkdir(parents=True, exist_ok=True)
         database_path = data_dir / DATABASE_FILENAME
+        async with _open_lock(database_path):
+            if database_path.exists():
+                database = cls(database_path)
+                await database.initialize()
+                return database
 
-        if database_path.exists():
+            migration_time = int(now if now is not None else time.time())
+            legacy_data = await asyncio.to_thread(
+                _read_legacy_json_files,
+                data_dir,
+                migration_time,
+            )
+            stale_path = database_path.with_suffix(database_path.suffix + ".importing")
+            await asyncio.to_thread(stale_path.unlink, missing_ok=True)
+            temporary_path = database_path.with_name(
+                f"{database_path.name}.importing-{uuid.uuid4().hex}"
+            )
+
+            temporary_database = cls(temporary_path)
+            try:
+                await temporary_database.initialize(use_wal=False)
+                await temporary_database.import_legacy_data(
+                    legacy_data,
+                    now=migration_time,
+                )
+                await temporary_database.close()
+                try:
+                    await asyncio.to_thread(os.link, temporary_path, database_path)
+                except FileExistsError:
+                    logger.info("检测到其他任务已完成首次迁移，使用现有正式数据库")
+                finally:
+                    await asyncio.to_thread(temporary_path.unlink, missing_ok=True)
+            except BaseException:
+                try:
+                    await asyncio.shield(temporary_database.close())
+                except BaseException as cleanup_error:
+                    logger.warning("关闭迁移临时数据库失败: %s", cleanup_error)
+                try:
+                    await asyncio.shield(
+                        asyncio.to_thread(temporary_path.unlink, missing_ok=True)
+                    )
+                except BaseException as cleanup_error:
+                    logger.warning("删除迁移临时数据库失败: %s", cleanup_error)
+                raise
+
             database = cls(database_path)
             await database.initialize()
             return database
-
-        migration_time = int(now if now is not None else time.time())
-        legacy_data = await asyncio.to_thread(
-            _read_legacy_json_files,
-            data_dir,
-            migration_time,
-        )
-        temporary_path = database_path.with_suffix(database_path.suffix + ".importing")
-        await asyncio.to_thread(temporary_path.unlink, missing_ok=True)
-
-        temporary_database = cls(temporary_path)
-        try:
-            await temporary_database.initialize(use_wal=False)
-            await temporary_database.import_legacy_data(
-                legacy_data,
-                now=migration_time,
-            )
-            await temporary_database.close()
-            await asyncio.to_thread(os.replace, temporary_path, database_path)
-        except Exception:
-            await temporary_database.close()
-            await asyncio.to_thread(temporary_path.unlink, missing_ok=True)
-            raise
-
-        database = cls(database_path)
-        await database.initialize()
-        return database
 
     @property
     def connection(self) -> aiosqlite.Connection:
@@ -337,11 +479,12 @@ class McDatabase:
             raise
 
     async def close(self) -> None:
-        if self._connection is None:
-            return
-        connection = self._connection
-        self._connection = None
-        await connection.close()
+        async with self._operation_lock:
+            if self._connection is None:
+                return
+            connection = self._connection
+            self._connection = None
+            await connection.close()
 
     @asynccontextmanager
     async def _transaction(self) -> AsyncIterator[aiosqlite.Connection]:
@@ -350,11 +493,13 @@ class McDatabase:
             await connection.execute("BEGIN IMMEDIATE")
             try:
                 yield connection
-            except BaseException:
-                await connection.rollback()
-                raise
-            else:
                 await connection.commit()
+            except BaseException:
+                try:
+                    await asyncio.shield(connection.rollback())
+                except BaseException as rollback_error:
+                    logger.error("SQLite 事务回滚失败: %s", rollback_error)
+                raise
 
     async def import_legacy_data(
         self,
@@ -527,27 +672,39 @@ class McDatabase:
             for row in rows
         ]
 
+    @staticmethod
+    async def _get_server_row(
+        connection: aiosqlite.Connection,
+        scope_id: str,
+        identifier: str,
+    ) -> aiosqlite.Row | None:
+        identifier = str(identifier)
+        if identifier.isdigit():
+            cursor = await connection.execute(
+                "SELECT * FROM servers WHERE scope_id = ? AND server_id = ?",
+                (scope_id, int(identifier)),
+            )
+            row = await cursor.fetchone()
+            if row is not None:
+                return row
+
+        cursor = await connection.execute(
+            "SELECT * FROM servers WHERE scope_id = ? AND name = ?",
+            (scope_id, identifier),
+        )
+        return await cursor.fetchone()
+
     async def get_server(
         self,
         scope_id: str,
         identifier: str,
     ) -> dict[str, Any] | None:
-        identifier = str(identifier)
         async with self._operation_lock:
-            if identifier.isdigit():
-                cursor = await self.connection.execute(
-                    "SELECT * FROM servers WHERE scope_id = ? AND server_id = ?",
-                    (scope_id, int(identifier)),
-                )
-                row = await cursor.fetchone()
-                if row is not None:
-                    return _server_to_dict(row)
-
-            cursor = await self.connection.execute(
-                "SELECT * FROM servers WHERE scope_id = ? AND name = ?",
-                (scope_id, identifier),
+            row = await self._get_server_row(
+                self.connection,
+                scope_id,
+                str(identifier),
             )
-            row = await cursor.fetchone()
         return _server_to_dict(row) if row is not None else None
 
     async def find_server_by_host(
@@ -565,6 +722,7 @@ class McDatabase:
 
     async def add_server(self, scope_id: str, name: str, host: str) -> dict[str, Any] | None:
         now = int(time.time())
+        created: dict[str, Any] | None = None
         try:
             async with self._transaction() as connection:
                 await self._ensure_scope(connection, scope_id)
@@ -587,19 +745,26 @@ class McDatabase:
                     "UPDATE scopes SET next_id = ? WHERE scope_id = ?",
                     (server_id + 1, scope_id),
                 )
+                row = await self._get_server_row(connection, scope_id, str(server_id))
+                if row is None:
+                    raise RuntimeError("新增服务器后无法读取记录")
+                created = _server_to_dict(row)
         except aiosqlite.IntegrityError:
             return None
-        return await self.get_server(scope_id, str(server_id))
+        return created
 
     async def delete_server(self, scope_id: str, identifier: str) -> dict[str, Any] | None:
-        server = await self.get_server(scope_id, identifier)
-        if server is None:
-            return None
         async with self._transaction() as connection:
-            await connection.execute(
+            row = await self._get_server_row(connection, scope_id, identifier)
+            if row is None:
+                return None
+            server = _server_to_dict(row)
+            cursor = await connection.execute(
                 "DELETE FROM servers WHERE scope_id = ? AND server_id = ?",
                 (scope_id, int(server["id"])),
             )
+            if cursor.rowcount != 1:
+                raise RuntimeError("删除服务器时记录数量异常")
         return server
 
     async def update_server(
@@ -609,23 +774,35 @@ class McDatabase:
         new_name: str | None = None,
         new_host: str | None = None,
     ) -> dict[str, Any] | None:
-        server = await self.get_server(scope_id, identifier)
-        if server is None:
-            return None
-        name = new_name if new_name is not None else server["name"]
-        host = new_host if new_host is not None else server["host"]
+        updated: dict[str, Any] | None = None
         try:
             async with self._transaction() as connection:
-                await connection.execute(
+                row = await self._get_server_row(connection, scope_id, identifier)
+                if row is None:
+                    return None
+                server = _server_to_dict(row)
+                name = new_name if new_name is not None else server["name"]
+                host = new_host if new_host is not None else server["host"]
+                cursor = await connection.execute(
                     """
                     UPDATE servers SET name = ?, host = ?
                     WHERE scope_id = ? AND server_id = ?
                     """,
                     (name, host, scope_id, int(server["id"])),
                 )
+                if cursor.rowcount != 1:
+                    raise RuntimeError("更新服务器时记录数量异常")
+                row = await self._get_server_row(
+                    connection,
+                    scope_id,
+                    str(server["id"]),
+                )
+                if row is None:
+                    raise RuntimeError("更新服务器后无法读取记录")
+                updated = _server_to_dict(row)
         except aiosqlite.IntegrityError:
             return None
-        return await self.get_server(scope_id, str(server["id"]))
+        return updated
 
     async def update_server_status(
         self,
@@ -635,29 +812,32 @@ class McDatabase:
         *,
         now: int | None = None,
     ) -> bool:
-        server = await self.get_server(scope_id, identifier)
-        if server is None:
-            return False
         timestamp = int(now if now is not None else time.time())
         async with self._transaction() as connection:
+            row = await self._get_server_row(connection, scope_id, identifier)
+            if row is None:
+                return False
+            server_id = int(row["server_id"])
             if success:
-                await connection.execute(
+                cursor = await connection.execute(
                     """
                     UPDATE servers
                     SET last_success_time = ?, failed_count = 0
                     WHERE scope_id = ? AND server_id = ?
                     """,
-                    (timestamp, scope_id, int(server["id"])),
+                    (timestamp, scope_id, server_id),
                 )
             else:
-                await connection.execute(
+                cursor = await connection.execute(
                     """
                     UPDATE servers
                     SET last_failed_time = ?, failed_count = failed_count + 1
                     WHERE scope_id = ? AND server_id = ?
                     """,
-                    (timestamp, scope_id, int(server["id"])),
+                    (timestamp, scope_id, server_id),
                 )
+            if cursor.rowcount != 1:
+                raise RuntimeError("更新服务器状态时记录数量异常")
         return True
 
     async def _upsert_point(
