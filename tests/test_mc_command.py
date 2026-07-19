@@ -1830,6 +1830,49 @@ class ScopeIdentityTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AstrBotCommandContractTests(unittest.TestCase):
+    def test_help_matches_current_commands_permissions_and_edge_cases(self):
+        help_text = MAIN.HELP_INFO
+        command_tokens = {
+            line.split(maxsplit=1)[0]
+            for line in help_text.splitlines()
+            if line.startswith("/")
+        }
+
+        self.assertEqual(help_text, help_text.strip())
+        self.assertTrue(
+            {
+                "/mchelp",
+                "/mc",
+                "/mclist",
+                "/mcdata",
+                "/mcget",
+                "/mcadd",
+                "/mcdel",
+                "/mcup",
+                "/mccleanup",
+            }.issubset(command_tokens)
+        )
+        for expected in (
+            "管理员查询命令（绑定子群可用）",
+            "服务器管理命令（仅 AstrBot 管理员，绑定子群不可用）",
+            "列出服务器 ID、名称和地址",
+            "force=True 只跳过连通性预检",
+            "私网访问保护",
+            "单个纯数字命中服务器 ID 时查询该服，否则作为全服小时数",
+            "只改地址时请把当前名称填作新名称",
+            "通报群可以是当前 Q 群或其绑定子群",
+            "人数不变的玩家替换无法检测",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, help_text)
+        for obsolete in (
+            "跳过预查询检查强制添加",
+            "列出所有服务器及其 ID",
+            "仅传时间范围时输出",
+        ):
+            with self.subTest(obsolete=obsolete):
+                self.assertNotIn(obsolete, help_text)
+
     def test_constructor_accepts_astrbot_config_injection(self):
         plugin = MAIN.MyPlugin(
             None,
