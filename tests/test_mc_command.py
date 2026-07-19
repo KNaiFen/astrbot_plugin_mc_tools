@@ -71,8 +71,6 @@ def _install_astrbot_stubs() -> None:
     star.Context = Context
     star.Star = Star
     star.StarTools = StarTools
-    star.register = _decorator
-
     sys.modules.update(
         {
             "astrbot": astrbot,

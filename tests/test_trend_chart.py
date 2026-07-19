@@ -2,11 +2,13 @@ import base64
 import io
 import unittest
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageDraw
 
 from script.trend_chart import (
+    BUNDLED_FONT_PATH,
     TARGET_POINT_COUNT,
     _load_font,
     _monotone_curve_points,
@@ -22,6 +24,13 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 class TrendChartTests(unittest.TestCase):
+    def test_bundled_open_source_font_is_loaded(self):
+        font = _load_font(18)
+
+        self.assertTrue(BUNDLED_FONT_PATH.is_file())
+        self.assertEqual(BUNDLED_FONT_PATH.resolve(), Path(font.path).resolve())
+        self.assertGreater(font.getlength("测试服务器"), 0)
+
     def test_target_timestamps_are_twenty_one_equal_points_with_endpoints(self):
         targets = build_target_timestamps(100, 2100)
 

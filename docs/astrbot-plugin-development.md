@@ -240,7 +240,7 @@ await self.delete_kv_data("key")
 | `plain_result()`、`chain_result()` | 存在 | 保留 |
 | `Comp.Image.fromBase64()` | 存在 | 保留裸 Base64 输入 |
 | `StarTools.get_data_dir("astrbot_mcgetter")` | 存在 | 视为历史数据契约，改名必须迁移 |
-| `@register(...)` | 仍可用但已废弃 | 在兼容性重构中移除，元数据以 `metadata.yaml` 为准 |
+| `@register(...)` | 仍可用但已废弃 | 已移除，插件元数据完全由 `metadata.yaml` 提供 |
 | `astrbot.core.message.components` | 内部路径可用 | 改为 `astrbot.api.message_components` |
 | 构造函数内 `create_task()` | Python 可运行 | 已移至 `initialize()` 并在 `terminate()` 取消 |
 

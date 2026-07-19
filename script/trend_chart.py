@@ -16,6 +16,11 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 TARGET_POINT_COUNT = 21
 SHORT_RANGE_SECONDS = 7 * 24 * 60 * 60
 RENDER_SCALE = 2
+BUNDLED_FONT_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "resource"
+    / "NotoSansCJKsc-Regular.subset.otf"
+)
 
 BACKGROUND = (24, 26, 28)
 FOREGROUND = (238, 240, 242)
@@ -299,7 +304,7 @@ def _monotone_curve_points(
 
 def _load_font(size: int) -> ImageFont.ImageFont:
     candidates = [
-        Path(__file__).resolve().parent.parent / "resource" / "msyh.ttf",
+        BUNDLED_FONT_PATH,
         Path("/System/Library/Fonts/PingFang.ttc"),
         Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),

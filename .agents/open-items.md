@@ -14,7 +14,7 @@
 - [x] 按数据分辨率修正趋势图取点、真实缺口和坐标标签。
 - [x] 增加地址策略、scope 配额、有界采样队列及输出上限。
 - [x] 声明时区依赖与 AstrBot/Python 兼容边界。
-- [ ] 替换无明确再分发授权的字体，删除确认无引用的遗留模块。
+- [x] 替换无明确再分发授权的字体，删除确认无引用的遗留模块。
 - [ ] 增加 CI、AstrBot 命令契约测试并同步最终文档。
 
 ## 已完成
@@ -29,10 +29,3 @@
 - [x] README 与 `LICENSE` 许可证说明统一为 AGPL-3.0。
 - [x] README 与 `metadata.yaml` 使用同一仓库地址。
 - [x] 消息组件切换到 `astrbot.api.message_components` 公共入口。
-
-## 待排期
-
-- [ ] 移除已废弃的 `@register(...)`，完全使用 `metadata.yaml` 元数据。
-- [ ] 确认没有外部依赖后删除未引用的 `script/json_operate.py` 和 `script/get_img.py`。
-- [ ] 精简 `get_server_status()` 返回字段，避免分钟采样处理不再使用的状态图片数据。
-- [ ] 优化或裁剪约 21 MiB 的字体，为官方市场 16 MB 打包限制保留余量。

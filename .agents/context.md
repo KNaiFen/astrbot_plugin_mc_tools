@@ -24,7 +24,7 @@
 - `script/trend_chart.py`：固定 21 点、分辨率感知的唯一桶匹配、真实缺口、北京时间标签和防过冲曲线。
 - `script/get_server_info.py`：轻量 `mcstatus` 与单服查询时按需获取的 CSU 玩家列表。
 - `script/server_address.py`：服务器地址规范化、端口校验和最终非公网端点阻断。
-- `script/json_operate.py`、`script/get_img.py`：不再被当前入口引用的 `v1.x` 遗留模块。
+- `resource/NotoSansCJKsc-Regular.subset.otf`：OFL-1.1 的约 3.2 MiB 常用中文字体子集；许可证和来源见 `resource/README.md`。
 
 ## 数据契约
 
@@ -59,6 +59,7 @@
 - 网络和持久化保持异步；Pillow 渲染移到工作线程。
 - 每个完成任务都要验证并用中文描述提交。
 - 不覆盖或回退非当前任务改动。
+- `v1.x` 的 JSON/状态图模块已经删除；不得重新引入双持久化路径。
 
 ## 有用路径
 

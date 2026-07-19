@@ -21,12 +21,11 @@
 | `script/trend_chart.py` | 21 点最近邻采样、缺口断线、曲线与坐标轴 PNG 渲染 |
 | `script/get_server_info.py` | 轻量 `mcstatus` 查询、最终端点校验与按需 CSU 玩家列表 HTTP 请求 |
 | `script/server_address.py` | 域名/IP/端口规范化及非公网地址阻断 |
-| `script/json_operate.py` | `v1.x` 遗留 JSON 模块；当前入口不再导入或调用 |
-| `script/get_img.py` | `v1.x` 遗留状态图片模块；当前 `/mc` 不再调用 |
-| `resource/msyh.ttf` | 趋势图中文字体 |
+| `resource/NotoSansCJKsc-Regular.subset.otf` | OFL-1.1 的 GB2312 常用中文趋势图字体子集 |
+| `resource/NotoSansCJK-LICENSE.txt` | Noto CJK Sans 完整字体许可证 |
 | `tests/` | 数据库、迁移、命令、采样生命周期、参数和图表测试 |
 
-遗留模块保留不代表运行时仍会更新 JSON；当前持久化入口只有 `McDatabase`。
+`v1.x` 的 `script/json_operate.py`、`script/get_img.py` 和默认图标已经删除；当前持久化入口只有 `McDatabase`，实时状态只输出文字。
 
 ## 命令契约
 
@@ -198,6 +197,4 @@ python3 -m unittest discover -s tests -v
 
 1. 仓库没有内置 AstrBot 实例，真实插件加载、权限、消息链和热重载尚未自动化冒烟。
 2. 旧版空私聊 scope 的数据归属不可恢复，需要由维护者结合部署记录手动确认后再迁移。
-3. `@register(...)` 在 AstrBot 4.26.7 可用但已废弃，后续应完全依赖 `metadata.yaml`。
-4. `script/json_operate.py` 和 `script/get_img.py` 是未被入口引用的遗留模块，后续可在确认没有外部依赖后删除。
-5. 打包仍包含约 21 MiB 的中文字体，官方市场发布体积余量有限。
+3. 内置字体是 GB2312 常用中文子集，生僻汉字可能回退为空白字形；更新字形范围时需要重新核对市场包体积。

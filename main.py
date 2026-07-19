@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import astrbot.api.message_components as Comp
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
-from astrbot.api.star import Context, Star, StarTools, register
+from astrbot.api.star import Context, Star, StarTools
 
 from .script.database import MAX_SERVERS_PER_SCOPE, McDatabase
 from .script.get_server_info import get_server_status
@@ -59,12 +59,6 @@ HELP_INFO = """
 """
 
 
-@register(
-    "astrbot_mcgetter_enhanced",
-    "薄暝",
-    "查询 MC 服务器信息、玩家列表和在线人数趋势",
-    "2.0.0",
-)
 class MyPlugin(Star):
     """Minecraft 服务器状态和趋势查询插件。"""
 

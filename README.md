@@ -164,6 +164,8 @@ python3 -m unittest discover -s tests -v
 
 本项目使用 [AGPL-3.0](LICENSE) 许可证。
 
+趋势图内置的 Noto Sans CJK SC 字体子集使用 SIL Open Font License 1.1，来源、子集范围和完整字体许可证见 [`resource/README.md`](resource/README.md) 与 [`resource/NotoSansCJK-LICENSE.txt`](resource/NotoSansCJK-LICENSE.txt)。
+
 ## 支持
 
 - [AstrBot 文档](https://astrbot.app)
