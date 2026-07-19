@@ -630,7 +630,9 @@ class MyPlugin(Star):
                 str(identifier),
             )
             if deleted:
-                yield event.plain_result(f"成功删除服务器 {identifier}")
+                yield event.plain_result(
+                    f"成功删除服务器 {deleted['name']} (ID: {deleted['id']})"
+                )
             else:
                 yield event.plain_result(f"无法删除 {identifier}，请检查是否存在")
         except Exception as exc:

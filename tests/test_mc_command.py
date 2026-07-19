@@ -470,6 +470,21 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
         )
         self.plugin.database.get_all_servers.assert_not_awaited()
 
+    async def test_mcdel_success_returns_deleted_name_and_id(self):
+        self.plugin.database.delete_server.return_value = {
+            "id": 12,
+            "name": "十二号服",
+            "host": "twelve.example.com",
+        }
+
+        results = await collect_results(self.plugin.mcdel(self.event, "12"))
+
+        self.assertEqual(results, ["成功删除服务器 十二号服 (ID: 12)"])
+        self.plugin.database.delete_server.assert_awaited_once_with(
+            TEST_SCOPE_ID,
+            "12",
+        )
+
     async def test_child_read_commands_use_main_scope_without_cleanup(self):
         configure_group_sharing(self.plugin)
         main_scope = "session:adapter-a:GroupMessage:10000"
