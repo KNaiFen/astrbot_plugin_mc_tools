@@ -93,6 +93,7 @@ def _install_project_dependency_stubs() -> None:
     server_info.get_server_status = _async_noop
 
     chart = types.ModuleType(f"{PACKAGE_NAME}.script.trend_chart")
+    chart.calculate_query_interval = lambda *_args, **_kwargs: 120
     chart.generate_trend_chart_image = lambda *_args, **_kwargs: "image"
 
     sys.modules.update(
@@ -508,7 +509,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.database.get_all_servers.return_value = self.servers
 
     async def test_default_window_renders_only_servers_with_data(self):
-        async def trend_points(_scope, server_id, _start, _end):
+        async def trend_points(_scope, server_id, _start, _end, **_kwargs):
             if server_id == 9:
                 return [
                     types.SimpleNamespace(
@@ -537,6 +538,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
             start_time=13_600,
             end_time=100_000,
             range_label="24 小时",
+            interval_seconds=120,
         )
 
     async def test_numeric_argument_selects_server_when_id_exists(self):
@@ -555,9 +557,16 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(results, [["chart"]])
         self.plugin.database.get_server.assert_awaited_once_with(TEST_SCOPE_ID, "14")
+        self.plugin.database.get_trend_points.assert_awaited_once_with(
+            TEST_SCOPE_ID,
+            14,
+            13_600,
+            100_000,
+            interval_seconds=120,
+        )
 
     async def test_numeric_argument_is_all_server_hours_when_id_is_absent(self):
-        async def trend_points(_scope, server_id, _start, _end):
+        async def trend_points(_scope, server_id, _start, _end, **_kwargs):
             return [
                 types.SimpleNamespace(
                     timestamp=99_000,
@@ -584,6 +593,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(render_call.kwargs["start_time"], 49_600)
             self.assertEqual(render_call.kwargs["end_time"], 100_000)
             self.assertEqual(render_call.kwargs["range_label"], "14 小时")
+            self.assertEqual(render_call.kwargs["interval_seconds"], 120)
 
     async def test_all_server_render_failure_does_not_hide_other_images(self):
         self.plugin.database.get_trend_points.return_value = [
@@ -653,6 +663,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
             start_time=13_600,
             end_time=100_000,
             range_label="24 小时",
+            interval_seconds=120,
         )
 
     async def test_invalid_or_oversized_range_is_not_silently_clamped(self):

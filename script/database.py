@@ -1151,30 +1151,87 @@ class McDatabase:
         end_time: int,
         *,
         margin_seconds: int = 60 * 60,
+        interval_seconds: int | None = None,
     ) -> list[TrendPoint]:
+        if interval_seconds is not None and int(interval_seconds) < 60:
+            raise ValueError("趋势聚合间隔不能小于 60 秒")
+
         async with self._operation_lock:
-            cursor = await self.connection.execute(
-                """
-                SELECT bucket_start, bucket_minutes, max_online, sample_count
-                FROM trend_points
-                WHERE scope_id = ? AND server_id = ?
-                  AND bucket_start >= ? AND bucket_start <= ?
-                ORDER BY bucket_start
-                """,
-                (
-                    scope_id,
-                    int(server_id),
-                    int(start_time) - max(0, int(margin_seconds)),
-                    int(end_time) + max(0, int(margin_seconds)),
-                ),
-            )
+            if interval_seconds is None:
+                cursor = await self.connection.execute(
+                    """
+                    SELECT
+                        bucket_start + bucket_minutes * 30 AS point_timestamp,
+                        bucket_minutes, max_online, sample_count
+                    FROM trend_points
+                    WHERE scope_id = ? AND server_id = ?
+                      AND bucket_start >= ? AND bucket_start <= ?
+                    ORDER BY bucket_start, bucket_minutes
+                    """,
+                    (
+                        scope_id,
+                        int(server_id),
+                        int(start_time) - max(0, int(margin_seconds)),
+                        int(end_time) + max(0, int(margin_seconds)),
+                    ),
+                )
+            else:
+                interval = int(interval_seconds)
+                cursor = await self.connection.execute(
+                    """
+                    WITH source AS (
+                        SELECT
+                            bucket_start + bucket_minutes * 30 AS midpoint,
+                            bucket_minutes,
+                            max_online,
+                            sample_count
+                        FROM trend_points
+                        WHERE scope_id = ? AND server_id = ?
+                          AND bucket_start >= ?
+                          AND bucket_start <= ?
+                          AND bucket_start + bucket_minutes * 60 >= ?
+                    ), aggregated AS (
+                        SELECT
+                            CAST(midpoint / ? AS INTEGER) * ? AS display_start,
+                            MAX(bucket_minutes) AS source_minutes,
+                            MAX(max_online) AS max_online,
+                            SUM(sample_count) AS sample_count
+                        FROM source
+                        GROUP BY display_start
+                    )
+                    SELECT
+                        display_start + ? AS point_timestamp,
+                        source_minutes AS bucket_minutes,
+                        max_online,
+                        sample_count
+                    FROM aggregated
+                    ORDER BY display_start
+                    """,
+                    (
+                        scope_id,
+                        int(server_id),
+                        int(start_time) - SIXTY_MINUTES * 60,
+                        int(end_time),
+                        int(start_time),
+                        interval,
+                        interval,
+                        interval // 2,
+                    ),
+                )
             rows = await cursor.fetchall()
+        display_minutes = (
+            (int(interval_seconds) + 59) // 60
+            if interval_seconds is not None
+            else 0
+        )
         return [
             TrendPoint(
-                timestamp=int(row["bucket_start"])
-                + int(row["bucket_minutes"]) * 30,
+                timestamp=int(row["point_timestamp"]),
                 count=int(row["max_online"]),
-                resolution_minutes=int(row["bucket_minutes"]),
+                resolution_minutes=max(
+                    display_minutes,
+                    int(row["bucket_minutes"]),
+                ),
                 sample_count=int(row["sample_count"]),
             )
             for row in rows

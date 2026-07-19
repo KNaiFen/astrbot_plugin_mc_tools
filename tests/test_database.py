@@ -111,6 +111,40 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(points[0].resolution_minutes, ONE_MINUTE)
         self.assertEqual(points[0].sample_count, 10)
 
+    async def test_chart_query_aggregates_each_interval_with_maximum(self):
+        database = await self.open_database()
+        server = await database.add_server("100", "主服", "main.example.com")
+        await database.record_samples(
+            [
+                ("100", server["id"], 0, 1),
+                ("100", server["id"], 60, 9),
+                ("100", server["id"], 120, 3),
+                ("100", server["id"], 300, 4),
+                ("100", server["id"], 360, 8),
+            ]
+        )
+
+        points = await database.get_trend_points(
+            "100",
+            server["id"],
+            0,
+            600,
+            interval_seconds=300,
+        )
+
+        self.assertEqual(
+            [
+                (
+                    point.timestamp,
+                    point.count,
+                    point.resolution_minutes,
+                    point.sample_count,
+                )
+                for point in points
+            ],
+            [(150, 9, 5, 3), (450, 8, 5, 2)],
+        )
+
     async def test_legacy_group_scope_migrates_atomically_and_only_once(self):
         database = await self.open_database()
         server = await database.add_server("10001", "主服", "main.example.com")

@@ -8,15 +8,18 @@ from zoneinfo import ZoneInfo
 from PIL import Image, ImageDraw
 
 from script.trend_chart import (
+    AXIS_CANDIDATE_COUNT,
     BUNDLED_FONT_PATH,
-    TARGET_POINT_COUNT,
     _load_font,
-    _monotone_curve_points,
+    aggregate_history_max,
     build_target_timestamps,
+    calculate_query_interval,
     format_axis_timestamp,
     generate_trend_chart_image,
-    resample_nearest,
+    max_data_points_for_width,
     select_time_labels,
+    should_show_points,
+    split_series_on_gaps,
 )
 
 
@@ -31,101 +34,93 @@ class TrendChartTests(unittest.TestCase):
         self.assertEqual(BUNDLED_FONT_PATH.resolve(), Path(font.path).resolve())
         self.assertGreater(font.getlength("测试服务器"), 0)
 
-    def test_target_timestamps_are_twenty_one_equal_points_with_endpoints(self):
+    def test_axis_candidates_are_twenty_one_equal_points_with_endpoints(self):
         targets = build_target_timestamps(100, 2100)
 
-        self.assertEqual(len(targets), TARGET_POINT_COUNT)
+        self.assertEqual(len(targets), AXIS_CANDIDATE_COUNT)
         self.assertEqual(targets[0], 100)
         self.assertEqual(targets[-1], 2100)
         self.assertTrue(
             all(
                 targets[index + 1] - targets[index] == 100
-                for index in range(TARGET_POINT_COUNT - 1)
+                for index in range(AXIS_CANDIDATE_COUNT - 1)
             )
         )
 
-    def test_nearest_point_is_selected_and_distant_values_leave_gaps(self):
-        sampled = resample_nearest(
-            [(0, 1), (21, 3), (100, 7)],
+    def test_query_interval_uses_plot_width_and_nice_steps(self):
+        max_points = max_data_points_for_width(1000)
+
+        self.assertEqual(max_points, 890)
+        self.assertEqual(calculate_query_interval(24 * 3600), 2 * 60)
+        self.assertEqual(calculate_query_interval(7 * 24 * 3600), 15 * 60)
+        self.assertEqual(calculate_query_interval(365 * 24 * 3600), 12 * 3600)
+        self.assertLessEqual(
+            (24 * 3600 + calculate_query_interval(24 * 3600) - 1)
+            // calculate_query_interval(24 * 3600),
+            max_points,
+        )
+
+    def test_display_buckets_use_maximum_and_are_not_limited_to_axis_labels(self):
+        history = [
+            (minute * 60, minute % 7, 1)
+            for minute in range(60)
+        ]
+        one_minute = aggregate_history_max(
+            history,
             0,
-            200,
+            3600,
+            interval_seconds=60,
+        )
+        five_minutes = aggregate_history_max(
+            history,
+            0,
+            3600,
+            interval_seconds=5 * 60,
         )
 
-        self.assertEqual(len(sampled), TARGET_POINT_COUNT)
-        self.assertEqual(sampled[2].target_timestamp, 20)
-        self.assertEqual(sampled[2].source_timestamp, 21)
-        self.assertEqual(sampled[2].count, 3)
-        self.assertIsNone(sampled[4].count)
-        self.assertEqual(sampled[10].count, 7)
-
-    def test_short_window_uses_each_ten_minute_bucket_only_once(self):
-        history = [
-            (300 + index * 600, index, 10)
-            for index in range(7)
-        ]
-
-        sampled = resample_nearest(history, 0, 3600)
-        valid = [point for point in sampled if point.count is not None]
-
-        self.assertEqual(len(valid), 7)
+        self.assertEqual(len(one_minute), 60)
+        self.assertGreater(len(one_minute), AXIS_CANDIDATE_COUNT)
+        self.assertEqual(len(five_minutes), 12)
         self.assertEqual(
-            len({point.source_timestamp for point in valid}),
-            len(valid),
+            [point.count for point in five_minutes[:3]],
+            [4, 6, 6],
         )
-        self.assertEqual({point.segment_id for point in valid}, {0})
 
-    def test_missing_database_bucket_creates_real_curve_break(self):
+    def test_long_sampling_gap_creates_curve_break(self):
         history = [
-            (300, 1, 10),
-            (900, 2, 10),
-            (2100, 4, 10),
-            (2700, 5, 10),
+            *((minute * 60, minute % 4, 1) for minute in range(11)),
+            *((7200 + minute * 60, minute % 5, 1) for minute in range(11)),
         ]
+        series = aggregate_history_max(
+            history,
+            0,
+            8000,
+            interval_seconds=60,
+        )
+        runs = split_series_on_gaps(series, interval_seconds=60)
 
-        sampled = resample_nearest(history, 0, 3600)
-        segment_ids = [
-            point.segment_id
-            for point in sampled
-            if point.count is not None
-        ]
+        self.assertEqual([len(run) for run in runs], [11, 11])
 
-        self.assertEqual(segment_ids, [0, 0, 1, 1])
-
-    def test_downsampling_keeps_eligible_source_segments_connected(self):
-        history = [
-            (index * 1800 + 900, index % 10, 30)
-            for index in range(7 * 48)
-        ]
-
-        sampled = resample_nearest(history, 0, 7 * 24 * 3600)
-        valid = [point for point in sampled if point.count is not None]
-
-        self.assertEqual(len(valid), TARGET_POINT_COUNT)
-        self.assertEqual({point.segment_id for point in valid}, {0})
-
+    def test_legacy_hourly_observations_remain_connected(self):
         legacy_hourly = [
             (300 + index * 3600, index % 10, 10)
             for index in range(24)
         ]
-        legacy_sampled = resample_nearest(legacy_hourly, 0, 24 * 3600)
-        legacy_valid = [
-            point for point in legacy_sampled if point.count is not None
-        ]
+        series = aggregate_history_max(
+            legacy_hourly,
+            0,
+            24 * 3600,
+            interval_seconds=2 * 60,
+        )
+        runs = split_series_on_gaps(series, interval_seconds=2 * 60)
 
-        self.assertGreater(len(legacy_valid), 2)
-        self.assertEqual({point.segment_id for point in legacy_valid}, {0})
+        self.assertEqual(len(series), 24)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(len(runs[0]), 24)
 
-    def test_monotone_curve_never_overshoots_adjacent_values(self):
-        source = [(0.0, 0.0), (10.0, 100.0), (20.0, 90.0), (30.0, 200.0)]
-        curve = _monotone_curve_points(source)
-
-        self.assertEqual(len(curve), (len(source) - 1) * 32 + 1)
-
-        for x, y in curve:
-            segment = min(2, int(x // 10))
-            low, high = sorted((source[segment][1], source[segment + 1][1]))
-            self.assertGreaterEqual(y, low)
-            self.assertLessEqual(y, high)
+    def test_point_markers_follow_pixel_density(self):
+        self.assertTrue(should_show_points(40, 890))
+        self.assertFalse(should_show_points(500, 890))
 
     def test_axis_time_uses_shanghai_timezone_and_range_specific_format(self):
         epoch = 0
@@ -136,7 +131,7 @@ class TrendChartTests(unittest.TestCase):
         start = int(datetime(2026, 1, 30, 12, tzinfo=SHANGHAI).timestamp())
         end = int(datetime(2026, 2, 2, 12, tzinfo=SHANGHAI).timestamp())
         timestamps = build_target_timestamps(start, end)
-        positions = [80 + index * 44 for index in range(TARGET_POINT_COUNT)]
+        positions = [80 + index * 44 for index in range(AXIS_CANDIDATE_COUNT)]
         image = Image.new("RGB", (1000, 120))
         draw = ImageDraw.Draw(image)
         labels = select_time_labels(
@@ -151,7 +146,7 @@ class TrendChartTests(unittest.TestCase):
         )
 
         self.assertEqual(labels[0].index, 0)
-        self.assertEqual(labels[-1].index, TARGET_POINT_COUNT - 1)
+        self.assertEqual(labels[-1].index, AXIS_CANDIDATE_COUNT - 1)
         self.assertIn("01-30", labels[0].text)
         self.assertIn("02-02", labels[-1].text)
         for previous, following in zip(labels, labels[1:]):
@@ -161,7 +156,7 @@ class TrendChartTests(unittest.TestCase):
         start = int(datetime(2026, 1, 1, 0, tzinfo=SHANGHAI).timestamp())
         end = start + 10 * 24 * 3600
         timestamps = build_target_timestamps(start, end)
-        positions = [80 + index * 44 for index in range(TARGET_POINT_COUNT)]
+        positions = [80 + index * 44 for index in range(AXIS_CANDIDATE_COUNT)]
         image = Image.new("RGB", (1000, 120))
         draw = ImageDraw.Draw(image)
 

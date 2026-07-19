@@ -13,10 +13,34 @@ from PIL import Image, ImageDraw, ImageFont
 
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
-TARGET_POINT_COUNT = 21
+AXIS_CANDIDATE_COUNT = 21
 SHORT_RANGE_SECONDS = 7 * 24 * 60 * 60
 RENDER_SCALE = 2
 OUTPUT_PALETTE_COLORS = 64
+DEFAULT_CHART_WIDTH = 1000
+DEFAULT_CHART_HEIGHT = 520
+PLOT_LEFT_PIXELS = 78
+PLOT_RIGHT_PADDING_PIXELS = 32
+POINT_VISIBILITY_SPACING = 8
+MIN_QUERY_INTERVAL_SECONDS = 60
+_NICE_INTERVALS_SECONDS = (
+    60,
+    2 * 60,
+    5 * 60,
+    10 * 60,
+    15 * 60,
+    30 * 60,
+    60 * 60,
+    2 * 60 * 60,
+    3 * 60 * 60,
+    6 * 60 * 60,
+    12 * 60 * 60,
+    24 * 60 * 60,
+    2 * 24 * 60 * 60,
+    7 * 24 * 60 * 60,
+    30 * 24 * 60 * 60,
+    365 * 24 * 60 * 60,
+)
 BUNDLED_FONT_PATH = (
     Path(__file__).resolve().parent.parent
     / "resource"
@@ -32,20 +56,10 @@ POINT = (255, 184, 77)
 
 
 @dataclass(frozen=True)
-class SampledPoint:
-    target_timestamp: float
-    count: int | None
-    source_timestamp: int | None
-    source_resolution_minutes: int | None = None
-    segment_id: int | None = None
-
-
-@dataclass(frozen=True)
-class _SourcePoint:
+class TrendSeriesPoint:
     timestamp: int
     count: int
     resolution_minutes: int
-    segment_id: int
 
 
 @dataclass(frozen=True)
@@ -61,7 +75,7 @@ def build_target_timestamps(
     start_time: int | float,
     end_time: int | float,
     *,
-    point_count: int = TARGET_POINT_COUNT,
+    point_count: int = AXIS_CANDIDATE_COUNT,
 ) -> list[float]:
     if point_count < 2:
         raise ValueError("目标点数量至少为 2")
@@ -74,22 +88,54 @@ def build_target_timestamps(
     ] + [float(end_time)]
 
 
-def resample_nearest(
+def max_data_points_for_width(width: int = DEFAULT_CHART_WIDTH) -> int:
+    """Grafana 风格：用有效绘图区像素数作为查询点数上限。"""
+    return max(
+        2,
+        int(width) - PLOT_LEFT_PIXELS - PLOT_RIGHT_PADDING_PIXELS,
+    )
+
+
+def calculate_query_interval(
+    duration_seconds: int,
+    *,
+    max_data_points: int | None = None,
+) -> int:
+    """按时间范围/像素宽度计算不小于一分钟的 nice interval。"""
+    duration = int(duration_seconds)
+    if duration <= 0:
+        raise ValueError("时间范围必须大于 0")
+    point_limit = int(
+        max_data_points
+        if max_data_points is not None
+        else max_data_points_for_width()
+    )
+    if point_limit < 2:
+        raise ValueError("最大数据点数量至少为 2")
+
+    raw_interval = max(MIN_QUERY_INTERVAL_SECONDS, duration / point_limit)
+    for interval in _NICE_INTERVALS_SECONDS:
+        if interval >= raw_interval:
+            return interval
+    largest = _NICE_INTERVALS_SECONDS[-1]
+    return int(math.ceil(raw_interval / largest) * largest)
+
+
+def aggregate_history_max(
     history: Sequence[tuple[int, int] | tuple[int, int, int]],
     start_time: int,
     end_time: int,
     *,
-    point_count: int = TARGET_POINT_COUNT,
-) -> list[SampledPoint]:
-    """按等距目标时间选择唯一的最近源桶，并保留真实采样缺口。"""
-    targets = build_target_timestamps(
-        start_time,
-        end_time,
-        point_count=point_count,
-    )
-    interval = (end_time - start_time) / (point_count - 1)
+    interval_seconds: int,
+) -> list[TrendSeriesPoint]:
+    """按统一显示桶取最大值，不把轴标签位置当作数据采样位置。"""
+    if end_time <= start_time:
+        raise ValueError("结束时间必须晚于开始时间")
+    interval = int(interval_seconds)
+    if interval < MIN_QUERY_INTERVAL_SECONDS:
+        raise ValueError("趋势聚合间隔不能小于 60 秒")
 
-    deduplicated: dict[int, tuple[int, int]] = {}
+    grouped: dict[int, tuple[int, int]] = {}
     for item in history:
         if len(item) == 2:
             timestamp, count = item
@@ -101,59 +147,96 @@ def resample_nearest(
         normalized_timestamp = int(timestamp)
         normalized_count = max(0, int(count))
         normalized_resolution = max(0, int(resolution_minutes))
-        previous = deduplicated.get(normalized_timestamp)
-        if previous is None or normalized_count > previous[0]:
-            deduplicated[normalized_timestamp] = (
+        half_bucket = normalized_resolution * 30
+        if (
+            normalized_timestamp + half_bucket < start_time
+            or normalized_timestamp - half_bucket > end_time
+        ):
+            continue
+
+        display_start = normalized_timestamp // interval * interval
+        previous = grouped.get(display_start)
+        if previous is None:
+            grouped[display_start] = (
                 normalized_count,
                 normalized_resolution,
             )
-
-    source_values = sorted(
-        (timestamp, count, resolution)
-        for timestamp, (count, resolution) in deduplicated.items()
-    )
-    source: list[_SourcePoint] = []
-    segment_id = -1
-    coverage_end: float | None = None
-    for timestamp, count, resolution in source_values:
-        half_bucket = resolution * 30
-        coverage_start = timestamp - half_bucket
-        if coverage_end is None or coverage_start > coverage_end + interval:
-            segment_id += 1
-        coverage_end = max(
-            float(timestamp + half_bucket),
-            coverage_end if coverage_end is not None else float("-inf"),
-        )
-        source.append(
-            _SourcePoint(timestamp, count, resolution, segment_id)
-        )
-
-    sampled = [SampledPoint(target, None, None) for target in targets]
-    candidates: list[tuple[float, int, int]] = []
-    for target_index, target in enumerate(targets):
-        for source_index, point in enumerate(source):
-            midpoint_distance = abs(point.timestamp - target)
-            half_bucket = point.resolution_minutes * 30
-            distance_to_coverage = max(0.0, midpoint_distance - half_bucket)
-            if distance_to_coverage <= interval:
-                candidates.append((midpoint_distance, target_index, source_index))
-
-    used_targets: set[int] = set()
-    used_sources: set[int] = set()
-    for _distance, target_index, source_index in sorted(candidates):
-        if target_index in used_targets or source_index in used_sources:
             continue
-        nearest = source[source_index]
-        sampled[target_index] = SampledPoint(
-            targets[target_index],
-            nearest.count,
-            nearest.timestamp,
-            nearest.resolution_minutes or None,
-            nearest.segment_id,
+        grouped[display_start] = (
+            max(previous[0], normalized_count),
+            max(previous[1], normalized_resolution),
         )
-        used_targets.add(target_index)
-        used_sources.add(source_index)
-    return sampled
+
+    display_minutes = (interval + 59) // 60
+    return [
+        TrendSeriesPoint(
+            timestamp=display_start + interval // 2,
+            count=count,
+            resolution_minutes=max(display_minutes, source_minutes),
+        )
+        for display_start, (count, source_minutes) in sorted(grouped.items())
+    ]
+
+
+def calculate_gap_threshold(
+    points: Sequence[TrendSeriesPoint],
+    *,
+    interval_seconds: int,
+) -> float:
+    """估算 Grafana span-null threshold，兼容旧的稀疏观测频率。"""
+    deltas = sorted(
+        following.timestamp - previous.timestamp
+        for previous, following in zip(points, points[1:])
+        if following.timestamp > previous.timestamp
+    )
+    if not deltas:
+        return float("inf")
+    observed_p75 = deltas[int((len(deltas) - 1) * 0.75)]
+    return max(
+        int(interval_seconds) * 3,
+        observed_p75 * 1.5,
+    )
+
+
+def split_series_on_gaps(
+    points: Sequence[TrendSeriesPoint],
+    *,
+    interval_seconds: int,
+) -> list[list[TrendSeriesPoint]]:
+    if not points:
+        return []
+    threshold = calculate_gap_threshold(
+        points,
+        interval_seconds=interval_seconds,
+    )
+    runs: list[list[TrendSeriesPoint]] = [[points[0]]]
+    for previous, point in zip(points, points[1:]):
+        source_threshold = (
+            max(previous.resolution_minutes, point.resolution_minutes)
+            * 60
+            * 6
+        )
+        if point.timestamp - previous.timestamp > max(threshold, source_threshold):
+            runs.append([])
+        runs[-1].append(point)
+    return runs
+
+
+def should_show_points(point_count: int, plot_width: int | float) -> bool:
+    if point_count <= 0:
+        return False
+    return point_count <= max(2, int(float(plot_width) / POINT_VISIBILITY_SPACING))
+
+
+def format_interval(interval_seconds: int) -> str:
+    interval = max(1, int(interval_seconds))
+    if interval % (24 * 60 * 60) == 0:
+        return f"{interval // (24 * 60 * 60)} 天"
+    if interval % (60 * 60) == 0:
+        return f"{interval // (60 * 60)} 小时"
+    if interval % 60 == 0:
+        return f"{interval // 60} 分钟"
+    return f"{interval} 秒"
 
 
 def format_axis_timestamp(timestamp: int | float, duration_seconds: int) -> str:
@@ -240,96 +323,6 @@ def nice_y_ticks(maximum: int, *, target_intervals: int = 5) -> tuple[list[int],
     return list(range(0, top + step, step)), top
 
 
-def _monotone_curve_points(
-    points: Sequence[tuple[float, float]],
-    *,
-    samples_per_segment: int = 32,
-) -> list[tuple[float, float]]:
-    """用保形 PCHIP 插值生成不会越过相邻端点的平滑曲线。"""
-    if len(points) < 2:
-        return list(points)
-
-    widths = [
-        points[index + 1][0] - points[index][0]
-        for index in range(len(points) - 1)
-    ]
-    if any(width <= 0 for width in widths):
-        raise ValueError("曲线点横坐标必须严格递增")
-    slopes = [
-        (points[index + 1][1] - points[index][1])
-        / widths[index]
-        for index in range(len(points) - 1)
-    ]
-    if len(points) == 2:
-        tangents = [slopes[0], slopes[0]]
-    else:
-        tangents = [0.0] * len(points)
-        for index in range(1, len(points) - 1):
-            previous = slopes[index - 1]
-            following = slopes[index]
-            if previous * following <= 0:
-                continue
-            previous_width = widths[index - 1]
-            following_width = widths[index]
-            previous_weight = 2 * following_width + previous_width
-            following_weight = following_width + 2 * previous_width
-            tangents[index] = (previous_weight + following_weight) / (
-                previous_weight / previous + following_weight / following
-            )
-
-        def endpoint_tangent(
-            width: float,
-            adjacent_width: float,
-            slope: float,
-            adjacent_slope: float,
-        ) -> float:
-            tangent = (
-                (2 * width + adjacent_width) * slope
-                - width * adjacent_slope
-            ) / (width + adjacent_width)
-            if tangent * slope <= 0:
-                return 0.0
-            if slope * adjacent_slope < 0 and abs(tangent) > abs(3 * slope):
-                return 3 * slope
-            return tangent
-
-        tangents[0] = endpoint_tangent(
-            widths[0],
-            widths[1],
-            slopes[0],
-            slopes[1],
-        )
-        tangents[-1] = endpoint_tangent(
-            widths[-1],
-            widths[-2],
-            slopes[-1],
-            slopes[-2],
-        )
-
-    curve: list[tuple[float, float]] = [points[0]]
-    for index in range(len(points) - 1):
-        x0, y0 = points[index]
-        x1, y1 = points[index + 1]
-        width = x1 - x0
-        low, high = sorted((y0, y1))
-        for sample_index in range(1, samples_per_segment + 1):
-            t = sample_index / samples_per_segment
-            t2 = t * t
-            t3 = t2 * t
-            h00 = 2 * t3 - 3 * t2 + 1
-            h10 = t3 - 2 * t2 + t
-            h01 = -2 * t3 + 3 * t2
-            h11 = t3 - t2
-            y = (
-                h00 * y0
-                + h10 * width * tangents[index]
-                + h01 * y1
-                + h11 * width * tangents[index + 1]
-            )
-            curve.append((x0 + width * t, min(high, max(low, y))))
-    return curve
-
-
 def _load_font(size: int) -> ImageFont.ImageFont:
     candidates = [
         BUNDLED_FONT_PATH,
@@ -367,28 +360,33 @@ def generate_trend_chart_image(
     start_time: int,
     end_time: int,
     range_label: str | None = None,
-    width: int = 1000,
-    height: int = 520,
+    interval_seconds: int | None = None,
+    width: int = DEFAULT_CHART_WIDTH,
+    height: int = DEFAULT_CHART_HEIGHT,
 ) -> str:
-    """生成固定 21 点、缺口断线的紧凑趋势 PNG，并返回 Base64。"""
+    """按像素分辨率生成 MAX 聚合、线性连接的紧凑趋势 PNG。"""
     if width < 720 or height < 420:
         raise ValueError("趋势图画布至少为 720x420")
 
     duration_seconds = end_time - start_time
-    window_history: list[tuple[int, int] | tuple[int, int, int]] = []
-    for item in history:
-        timestamp = int(item[0])
-        count = max(0, int(item[1]))
-        resolution = max(0, int(item[2])) if len(item) == 3 else 0
-        half_bucket = resolution * 30
-        if timestamp + half_bucket < start_time or timestamp - half_bucket > end_time:
-            continue
-        window_history.append(
-            (timestamp, count, resolution) if resolution else (timestamp, count)
+    if duration_seconds <= 0:
+        raise ValueError("结束时间必须晚于开始时间")
+    display_interval = int(
+        interval_seconds
+        if interval_seconds is not None
+        else calculate_query_interval(
+            duration_seconds,
+            max_data_points=max_data_points_for_width(width),
         )
-    sampled = resample_nearest(window_history, start_time, end_time)
-    real_maximum = max((point[1] for point in window_history), default=0)
-    valid_count = sum(point.count is not None for point in sampled)
+    )
+    series = aggregate_history_max(
+        history,
+        start_time,
+        end_time,
+        interval_seconds=display_interval,
+    )
+    real_maximum = max((point.count for point in series), default=0)
+    valid_count = len(series)
     ticks, y_maximum = nice_y_ticks(real_maximum)
 
     scale = RENDER_SCALE
@@ -400,8 +398,8 @@ def generate_trend_chart_image(
     axis_font = _load_font(12 * scale)
 
     widest_tick = max(_text_width(draw, str(tick), axis_font) for tick in ticks)
-    left = max(78 * scale, widest_tick + 24 * scale)
-    right = (width - 32) * scale
+    left = max(PLOT_LEFT_PIXELS * scale, widest_tick + 24 * scale)
+    right = (width - PLOT_RIGHT_PADDING_PIXELS) * scale
     top = 112 * scale
     bottom = (height - 70) * scale
     plot_width = right - left
@@ -423,14 +421,16 @@ def generate_trend_chart_image(
     )
     displayed_range = range_label or f"{duration_seconds // 3600} 小时"
     stat_text = (
-        f"最高值 {real_maximum}    有效点 {valid_count}/{TARGET_POINT_COUNT}    "
+        f"最高值 {real_maximum}    数据点 {valid_count}    "
+        f"查询间隔 {format_interval(display_interval)}    "
         f"时间范围 {displayed_range} ({start_text} 至 {end_text})"
     )
     stat_text = _fit_text(draw, stat_text, stat_font, (width - 64) * scale)
     draw.text((left, 62 * scale), stat_text, fill=MUTED, font=stat_font)
 
-    def x_at(index: int) -> float:
-        return left + plot_width * index / (TARGET_POINT_COUNT - 1)
+    def x_at(timestamp: int | float) -> float:
+        bounded = min(float(end_time), max(float(start_time), float(timestamp)))
+        return left + plot_width * (bounded - start_time) / duration_seconds
 
     def y_at(count: int) -> float:
         return bottom - plot_height * count / max(1, y_maximum)
@@ -450,8 +450,8 @@ def generate_trend_chart_image(
         )
     draw.rectangle((left, top, right, bottom), outline=GRID, width=scale)
 
-    target_times = [point.target_timestamp for point in sampled]
-    x_positions = [x_at(index) for index in range(TARGET_POINT_COUNT)]
+    target_times = build_target_timestamps(start_time, end_time)
+    x_positions = [x_at(timestamp) for timestamp in target_times]
     labels = select_time_labels(
         target_times,
         x_positions,
@@ -476,41 +476,33 @@ def generate_trend_chart_image(
             font=axis_font,
         )
 
-    runs: list[list[tuple[float, float]]] = []
-    current_run: list[tuple[float, float]] = []
-    current_segment: int | None = None
-    for index, point in enumerate(sampled):
-        if point.count is None:
-            continue
-        if current_run and point.segment_id != current_segment:
-            runs.append(current_run)
-            current_run = []
-        current_run.append((x_at(index), y_at(point.count)))
-        current_segment = point.segment_id
-    if current_run:
-        runs.append(current_run)
-
+    runs = split_series_on_gaps(
+        series,
+        interval_seconds=display_interval,
+    )
     for run in runs:
         if len(run) >= 2:
             draw.line(
-                _monotone_curve_points(run),
+                [(x_at(point.timestamp), y_at(point.count)) for point in run],
                 fill=CURVE,
                 width=3 * scale,
                 joint="curve",
             )
 
+    show_all_points = should_show_points(valid_count, plot_width / scale)
     radius = 4 * scale
-    for index, point in enumerate(sampled):
-        if point.count is None:
+    for run in runs:
+        if not show_all_points and len(run) > 1:
             continue
-        x = x_at(index)
-        y = y_at(point.count)
-        draw.ellipse(
-            (x - radius, y - radius, x + radius, y + radius),
-            fill=POINT,
-            outline=BACKGROUND,
-            width=scale,
-        )
+        for point in run:
+            x = x_at(point.timestamp)
+            y = y_at(point.count)
+            draw.ellipse(
+                (x - radius, y - radius, x + radius, y + radius),
+                fill=POINT,
+                outline=BACKGROUND,
+                width=scale,
+            )
 
     output = canvas.resize(
         (width, height),

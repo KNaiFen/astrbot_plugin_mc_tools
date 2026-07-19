@@ -13,7 +13,7 @@ from .script.database import MAX_SERVERS_PER_SCOPE, McDatabase
 from .script.get_server_info import get_server_status
 from .script.mcdata_args import RangeParseError, parse_mcdata_arguments
 from .script.server_address import ServerAddressError, parse_server_address
-from .script.trend_chart import generate_trend_chart_image
+from .script.trend_chart import calculate_query_interval, generate_trend_chart_image
 
 
 PLUGIN_DATA_NAME = "astrbot_mcgetter"
@@ -671,6 +671,7 @@ class MyPlugin(Star):
 
             end_time = int(time.time())
             start_time = end_time - request.duration.seconds
+            query_interval = calculate_query_interval(request.duration.seconds)
 
             selected_servers: list[dict[str, Any]]
             if request.identifier:
@@ -699,6 +700,7 @@ class MyPlugin(Star):
                     server["id"],
                     start_time,
                     end_time,
+                    interval_seconds=query_interval,
                 )
                 history: list[tuple[int, int, int]] = []
                 for point in points:
@@ -724,6 +726,7 @@ class MyPlugin(Star):
                         start_time=start_time,
                         end_time=end_time,
                         range_label=request.duration.label,
+                        interval_seconds=query_interval,
                     )
                 except Exception as exc:
                     logger.exception(
