@@ -17,6 +17,7 @@ from script.trend_chart import (
     format_axis_timestamp,
     generate_trend_chart_image,
     max_data_points_for_width,
+    select_marker_points,
     select_time_labels,
     should_show_points,
     split_series_on_gaps,
@@ -121,6 +122,32 @@ class TrendChartTests(unittest.TestCase):
     def test_point_markers_follow_pixel_density(self):
         self.assertTrue(should_show_points(40, 890))
         self.assertFalse(should_show_points(500, 890))
+
+    def test_collinear_middle_markers_are_hidden_but_turns_remain(self):
+        series = aggregate_history_max(
+            [
+                (index * 60, count, 1)
+                for index, count in enumerate((2, 2, 2, 2, 5, 8, 11, 9))
+            ],
+            0,
+            8 * 60,
+            interval_seconds=60,
+        )
+
+        markers = select_marker_points(series, show_all_points=True)
+
+        self.assertEqual(
+            [(point.timestamp, point.count) for point in markers],
+            [(30, 2), (210, 2), (390, 11), (450, 9)],
+        )
+        self.assertEqual(
+            select_marker_points(series, show_all_points=False),
+            [],
+        )
+        self.assertEqual(
+            select_marker_points(series[:1], show_all_points=False),
+            series[:1],
+        )
 
     def test_axis_time_uses_shanghai_timezone_and_range_specific_format(self):
         epoch = 0

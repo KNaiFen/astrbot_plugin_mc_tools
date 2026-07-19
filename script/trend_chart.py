@@ -228,6 +228,32 @@ def should_show_points(point_count: int, plot_width: int | float) -> bool:
     return point_count <= max(2, int(float(plot_width) / POINT_VISIBILITY_SPACING))
 
 
+def select_marker_points(
+    points: Sequence[TrendSeriesPoint],
+    *,
+    show_all_points: bool,
+) -> list[TrendSeriesPoint]:
+    if len(points) <= 1:
+        return list(points)
+    if not show_all_points:
+        return []
+
+    selected = [points[0]]
+    for previous, point, following in zip(points, points[1:], points[2:]):
+        previous_slope = (
+            (point.count - previous.count)
+            * (following.timestamp - point.timestamp)
+        )
+        following_slope = (
+            (following.count - point.count)
+            * (point.timestamp - previous.timestamp)
+        )
+        if previous_slope != following_slope:
+            selected.append(point)
+    selected.append(points[-1])
+    return selected
+
+
 def format_interval(interval_seconds: int) -> str:
     interval = max(1, int(interval_seconds))
     if interval % (24 * 60 * 60) == 0:
@@ -492,9 +518,10 @@ def generate_trend_chart_image(
     show_all_points = should_show_points(valid_count, plot_width / scale)
     radius = 4 * scale
     for run in runs:
-        if not show_all_points and len(run) > 1:
-            continue
-        for point in run:
+        for point in select_marker_points(
+            run,
+            show_all_points=show_all_points,
+        ):
             x = x_at(point.timestamp)
             y = y_at(point.count)
             draw.ellipse(
