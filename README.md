@@ -92,6 +92,8 @@ data/plugin_data/astrbot_mcgetter/mcgetter.sqlite3
 
 所有时间在数据库内使用 Unix 秒；用户可见时间按 `Asia/Shanghai` 显示。
 
+scope 使用 AstrBot 的统一会话来源标识，群聊和私聊均按平台实例与会话隔离。旧版纯群号 scope 会在该群首次执行数据命令时原子迁移；旧版所有私聊共用的空 scope 因无法判断数据归属而只读保留，不会自动分配给任意私聊用户。
+
 ### 旧 JSON 自动迁移
 
 只有正式数据库不存在时才会执行一次迁移：

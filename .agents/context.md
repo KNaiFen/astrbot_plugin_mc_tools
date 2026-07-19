@@ -17,7 +17,7 @@
 
 ## 架构摘要
 
-- `main.py`：9 个命令、SQLite 生命周期、实时查询、分钟采样和小时压缩调度。
+- `main.py`：9 个命令、统一会话 scope、SQLite 生命周期、实时查询、分钟采样和小时压缩调度。
 - `script/database.py`：四表 schema、CRUD、趋势事务、分层压缩和旧 JSON 原子迁移。
 - `script/mcdata_args.py`：`/mcdata` 参数兼容、单位与 365 天边界。
 - `script/trend_chart.py`：固定 21 点、最近邻缺口、北京时间标签和防过冲曲线。
@@ -33,6 +33,7 @@
 - 趋势当前 24 小时为 10 分钟、24 小时至 7 天为 30 分钟、7 天以上为永久 60 分钟最大值桶。
 - 所有存储时间为 Unix 秒，显示为 `Asia/Shanghai`。
 - 删除服务器必须级联删除趋势数据。
+- 运行时 scope 为 `session:{event.unified_msg_origin}`；旧纯群号 scope 首次访问时原子迁移，归属不明的旧空私聊 scope 不自动认领。
 
 ## 命令契约
 

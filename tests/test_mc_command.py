@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_NAME = "astrbot_mcgetter_enhanced"
+TEST_SCOPE_ID = "session:adapter-a:GroupMessage:10001"
 
 
 def _decorator(*_args, **_kwargs):
@@ -146,8 +147,32 @@ MAIN = _load_main_module()
 
 
 class FakeEvent:
+    def __init__(
+        self,
+        *,
+        origin="adapter-a:GroupMessage:10001",
+        group_id="10001",
+        platform_id="adapter-a",
+        session_id="10001",
+        sender_id="user-a",
+    ):
+        self.unified_msg_origin = origin
+        self._group_id = group_id
+        self._platform_id = platform_id
+        self._session_id = session_id
+        self._sender_id = sender_id
+
     def get_group_id(self):
-        return "10001"
+        return self._group_id
+
+    def get_platform_id(self):
+        return self._platform_id
+
+    def get_session_id(self):
+        return self._session_id
+
+    def get_sender_id(self):
+        return self._sender_id
 
     def plain_result(self, text):
         return text
@@ -169,6 +194,7 @@ def make_database_mock():
         add_server=AsyncMock(return_value=None),
         delete_server=AsyncMock(return_value=None),
         update_server=AsyncMock(return_value=None),
+        migrate_legacy_scope=AsyncMock(return_value=False),
         record_poll_results=AsyncMock(),
         cleanup_stale_servers=AsyncMock(return_value=[]),
         compact=AsyncMock(),
@@ -186,6 +212,7 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._sampling_lock = None
         self.plugin._query_semaphore = None
         self.plugin._last_compaction_hour = None
+        self.plugin._resolved_scope_ids = set()
         self.event = FakeEvent()
 
     async def test_all_servers_return_one_sorted_text_message_without_player_names(self):
@@ -196,7 +223,7 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.database.get_all_servers.return_value = servers
 
         async def query_status(*, host, server_id, scope_id):
-            self.assertEqual(scope_id, "10001")
+            self.assertEqual(scope_id, TEST_SCOPE_ID)
             if host == "two.example.com":
                 return {"plays_online": 3, "players_list": ["Alice"]}
             return None
@@ -212,11 +239,11 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.plugin._query_and_record_server.await_args_list,
             [
-                call(host="two.example.com", server_id="2", scope_id="10001"),
-                call(host="nine.example.com", server_id="9", scope_id="10001"),
+                call(host="two.example.com", server_id="2", scope_id=TEST_SCOPE_ID),
+                call(host="nine.example.com", server_id="9", scope_id=TEST_SCOPE_ID),
             ],
         )
-        self.plugin.database.cleanup_stale_servers.assert_awaited_once_with("10001")
+        self.plugin.database.cleanup_stale_servers.assert_awaited_once_with(TEST_SCOPE_ID)
 
     async def test_single_server_by_id_includes_player_names_and_skips_cleanup(self):
         selected = {"id": 9, "name": "九号服", "host": "nine.example.com"}
@@ -232,7 +259,7 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._query_and_record_server.assert_awaited_once_with(
             host="nine.example.com",
             server_id="9",
-            scope_id="10001",
+            scope_id=TEST_SCOPE_ID,
         )
         self.plugin.database.cleanup_stale_servers.assert_not_awaited()
 
@@ -307,6 +334,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._sampling_lock = None
         self.plugin._query_semaphore = None
         self.plugin._last_compaction_hour = None
+        self.plugin._resolved_scope_ids = set()
         self.event = FakeEvent()
         self.servers = {
             "2": {"id": 2, "name": "二号服", "host": "two.example.com"},
@@ -355,7 +383,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
             results = await collect_results(self.plugin.mcdata(self.event, "14"))
 
         self.assertEqual(results, [["chart"]])
-        self.plugin.database.get_server.assert_awaited_once_with("10001", "14")
+        self.plugin.database.get_server.assert_awaited_once_with(TEST_SCOPE_ID, "14")
 
     async def test_numeric_argument_is_all_server_hours_when_id_is_absent(self):
         async def trend_points(_scope, server_id, _start, _end):
@@ -438,6 +466,7 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._sampling_lock = None
         self.plugin._query_semaphore = None
         self.plugin._last_compaction_hour = None
+        self.plugin._resolved_scope_ids = set()
 
     def test_minute_alignment(self):
         self.assertEqual(self.plugin._seconds_until_next_minute(120.0), 60.0)
@@ -552,6 +581,62 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         database.close.assert_awaited_once_with()
         self.assertIsNone(plugin._trend_task)
         self.assertIsNone(plugin._database)
+
+
+class ScopeIdentityTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.plugin = MAIN.MyPlugin.__new__(MAIN.MyPlugin)
+        self.plugin._database = make_database_mock()
+        self.plugin._resolved_scope_ids = set()
+
+    async def test_same_group_id_on_different_adapters_is_isolated(self):
+        first = FakeEvent(origin="adapter-a:GroupMessage:10001")
+        second = FakeEvent(
+            origin="adapter-b:GroupMessage:10001",
+            platform_id="adapter-b",
+        )
+
+        first_scope = await self.plugin._scope_id(first)
+        second_scope = await self.plugin._scope_id(second)
+
+        self.assertEqual(first_scope, "session:adapter-a:GroupMessage:10001")
+        self.assertEqual(second_scope, "session:adapter-b:GroupMessage:10001")
+        self.assertNotEqual(first_scope, second_scope)
+        self.assertEqual(
+            self.plugin.database.migrate_legacy_scope.await_args_list,
+            [call("10001", first_scope), call("10001", second_scope)],
+        )
+
+    async def test_private_sessions_are_isolated_and_do_not_claim_empty_scope(self):
+        first = FakeEvent(
+            origin="adapter-a:FriendMessage:user-a",
+            group_id="",
+            session_id="user-a",
+            sender_id="user-a",
+        )
+        second = FakeEvent(
+            origin="adapter-a:FriendMessage:user-b",
+            group_id="",
+            session_id="user-b",
+            sender_id="user-b",
+        )
+
+        first_scope = await self.plugin._scope_id(first)
+        second_scope = await self.plugin._scope_id(second)
+
+        self.assertNotEqual(first_scope, second_scope)
+        self.plugin.database.migrate_legacy_scope.assert_not_awaited()
+
+    async def test_scope_migration_check_is_cached_for_session(self):
+        event = FakeEvent()
+
+        await self.plugin._scope_id(event)
+        await self.plugin._scope_id(event)
+
+        self.plugin.database.migrate_legacy_scope.assert_awaited_once_with(
+            "10001",
+            TEST_SCOPE_ID,
+        )
 
 
 class AstrBotCommandContractTests(unittest.TestCase):

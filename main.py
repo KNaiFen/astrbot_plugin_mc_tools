@@ -70,6 +70,7 @@ class MyPlugin(Star):
         self._sampling_lock: asyncio.Lock | None = None
         self._query_semaphore: asyncio.Semaphore | None = None
         self._last_compaction_hour: int | None = None
+        self._resolved_scope_ids: set[str] = set()
 
     async def initialize(self) -> None:
         if self._database is not None:
@@ -85,6 +86,7 @@ class MyPlugin(Star):
         self._sampling_lock = asyncio.Lock()
         self._query_semaphore = asyncio.Semaphore(MAX_QUERY_CONCURRENCY)
         self._last_compaction_hour = None
+        self._resolved_scope_ids.clear()
         self._trend_task = asyncio.create_task(
             self._sampling_loop(),
             name="astrbot-mcgetter-sampling",
@@ -116,8 +118,45 @@ class MyPlugin(Star):
         return self._database
 
     @staticmethod
-    def _scope_id(event: AstrMessageEvent) -> str:
-        return str(event.get_group_id())
+    def _scope_identity(event: AstrMessageEvent) -> tuple[str, str | None]:
+        origin = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        group_id = str(event.get_group_id() or "").strip()
+        if origin:
+            return f"session:{origin}", group_id or None
+
+        get_platform_id = getattr(event, "get_platform_id", None)
+        platform_id = str(get_platform_id() if callable(get_platform_id) else "").strip()
+        get_session_id = getattr(event, "get_session_id", None)
+        session_id = str(get_session_id() if callable(get_session_id) else "").strip()
+        get_sender_id = getattr(event, "get_sender_id", None)
+        sender_id = str(get_sender_id() if callable(get_sender_id) else "").strip()
+
+        platform_key = platform_id or "unknown-platform"
+        if group_id:
+            return f"session:{platform_key}:group:{group_id}", group_id
+        private_key = session_id or sender_id
+        if not private_key:
+            raise RuntimeError("当前消息事件缺少可用于隔离私聊数据的稳定会话 ID")
+        return f"session:{platform_key}:private:{private_key}", None
+
+    async def _scope_id(self, event: AstrMessageEvent) -> str:
+        scope_id, legacy_group_scope = self._scope_identity(event)
+        if scope_id in self._resolved_scope_ids:
+            return scope_id
+
+        if legacy_group_scope:
+            migrated = await self.database.migrate_legacy_scope(
+                legacy_group_scope,
+                scope_id,
+            )
+            if migrated:
+                logger.info(
+                    "已迁移旧群聊 scope: %s -> %s",
+                    legacy_group_scope,
+                    scope_id,
+                )
+        self._resolved_scope_ids.add(scope_id)
+        return scope_id
 
     @staticmethod
     def _seconds_until_next_minute(now: float) -> float:
@@ -248,7 +287,7 @@ class MyPlugin(Star):
     ) -> Optional[MessageEventResult]:
         """查询全部或指定服务器的当前在线状态。"""
         try:
-            scope_id = self._scope_id(event)
+            scope_id = await self._scope_id(event)
             servers = await self.database.get_all_servers(scope_id)
             if not servers:
                 yield event.plain_result("请先使用 /mcadd 添加服务器")
@@ -331,7 +370,7 @@ class MyPlugin(Star):
                     )
                     return
 
-            scope_id = self._scope_id(event)
+            scope_id = await self._scope_id(event)
             duplicate = await self.database.find_server_by_host(scope_id, host)
             if duplicate:
                 yield event.plain_result(
@@ -364,7 +403,7 @@ class MyPlugin(Star):
     ) -> MessageEventResult:
         try:
             deleted = await self.database.delete_server(
-                self._scope_id(event),
+                await self._scope_id(event),
                 str(identifier),
             )
             if deleted:
@@ -384,7 +423,7 @@ class MyPlugin(Star):
     ) -> MessageEventResult:
         try:
             server = await self.database.get_server(
-                self._scope_id(event),
+                await self._scope_id(event),
                 str(identifier),
             )
             if not server:
@@ -416,7 +455,7 @@ class MyPlugin(Star):
                 return
 
             updated = await self.database.update_server(
-                self._scope_id(event),
+                await self._scope_id(event),
                 str(identifier),
                 new_name,
                 new_host,
@@ -436,7 +475,7 @@ class MyPlugin(Star):
     @filter.command("mclist")
     async def mclist(self, event: AstrMessageEvent) -> MessageEventResult:
         try:
-            servers = await self.database.get_all_servers(self._scope_id(event))
+            servers = await self.database.get_all_servers(await self._scope_id(event))
             if not servers:
                 yield event.plain_result("没有保存的服务器")
                 return
@@ -454,7 +493,9 @@ class MyPlugin(Star):
     @filter.command("mccleanup")
     async def mccleanup(self, event: AstrMessageEvent) -> MessageEventResult:
         try:
-            deleted = await self.database.cleanup_stale_servers(self._scope_id(event))
+            deleted = await self.database.cleanup_stale_servers(
+                await self._scope_id(event)
+            )
             if deleted:
                 yield event.plain_result(self._format_cleanup_message(deleted))
             else:
@@ -489,7 +530,7 @@ class MyPlugin(Star):
     ) -> Optional[MessageEventResult]:
         """输出全部或指定服务器在固定时间窗口内的在线人数趋势图。"""
         try:
-            scope_id = self._scope_id(event)
+            scope_id = await self._scope_id(event)
             servers = await self.database.get_all_servers(scope_id)
             if not servers:
                 yield event.plain_result("当前群无已配置服务器，请先使用 /mcadd 添加。")

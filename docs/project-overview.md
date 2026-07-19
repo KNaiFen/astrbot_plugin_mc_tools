@@ -83,7 +83,9 @@ data/plugin_data/astrbot_mcgetter/mcgetter.sqlite3
 
 ### `scopes`
 
-以 `scope_id` 为主键，保存每个群范围的 `next_id` 和 `last_cleanup`。服务器 ID 在 scope 内单调递增。
+以 `scope_id` 为主键，保存每个会话范围的 `next_id` 和 `last_cleanup`。运行时优先使用 `session:{event.unified_msg_origin}`，从而隔离不同平台实例上的同号群和不同私聊；服务器 ID 在 scope 内单调递增。
+
+旧版纯群号 scope 在对应群首次访问时通过单事务复制服务器和趋势、删除旧 scope，并在 `meta` 记录迁移目标。若目标 scope 已存在则不自动合并，以免覆盖同名或同 ID 数据。旧版空字符串私聊 scope 无法可靠恢复到具体用户，会原样保留且不再作为运行时 scope 使用。
 
 ### `servers`
 
@@ -112,7 +114,7 @@ data/plugin_data/astrbot_mcgetter/mcgetter.sqlite3
 
 迁移成功后不移动、不删除、不更新旧 JSON。正式数据库一旦存在，后续启动直接打开数据库，不重复导入。
 
-空 scope 的历史文件名为 `.json`；迁移器对此有专门回归测试，映射回空字符串 scope。
+空 scope 的历史文件名为 `.json`；迁移器仍原样导入到空字符串 scope，避免丢失数据，但新私聊不会自动认领这批归属不明的数据。
 
 ## 采样与压缩
 
@@ -176,7 +178,7 @@ python3 -m unittest discover -s tests -v
 ## 剩余风险
 
 1. 仓库没有内置 AstrBot 实例，真实插件加载、权限、消息链和热重载尚未自动化冒烟。
-2. 私聊事件若没有稳定 group ID，会落到共享 scope；需要结合实际适配器设计稳定会话键及迁移。
+2. 旧版空私聊 scope 的数据归属不可恢复，需要由维护者结合部署记录手动确认后再迁移。
 3. `@register(...)` 在 AstrBot 4.26.7 可用但已废弃，后续应完全依赖 `metadata.yaml`。
 4. `script/json_operate.py` 和 `script/get_img.py` 是未被入口引用的遗留模块，后续可在确认没有外部依赖后删除。
 5. 打包仍包含约 21 MiB 的中文字体，官方市场发布体积余量有限。

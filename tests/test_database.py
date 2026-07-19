@@ -84,6 +84,36 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(points[0].resolution_minutes, TEN_MINUTES)
         self.assertEqual(points[0].sample_count, 10)
 
+    async def test_legacy_group_scope_migrates_atomically_and_only_once(self):
+        database = await self.open_database()
+        server = await database.add_server("10001", "主服", "main.example.com")
+        await database.record_sample("10001", server["id"], 12_345, 7)
+
+        new_scope = "session:adapter-a:GroupMessage:10001"
+        self.assertTrue(await database.migrate_legacy_scope("10001", new_scope))
+        self.assertEqual(await database.get_all_servers("10001"), {})
+        migrated = await database.get_server(new_scope, str(server["id"]))
+        self.assertEqual(migrated["name"], "主服")
+        points = await database.get_trend_points(new_scope, server["id"], 12_000, 13_000)
+        self.assertEqual([point.count for point in points], [7])
+        self.assertEqual(
+            await database.get_meta("scope_migration:10001"),
+            new_scope,
+        )
+        added = await database.add_server(new_scope, "二号服", "two.example.com")
+        self.assertEqual(added["id"], 2)
+        self.assertFalse(await database.migrate_legacy_scope("10001", new_scope))
+
+    async def test_legacy_scope_is_not_merged_into_existing_target(self):
+        database = await self.open_database()
+        await database.add_server("10001", "旧服", "old.example.com")
+        target = "session:adapter-a:GroupMessage:10001"
+        await database.add_server(target, "新服", "new.example.com")
+
+        self.assertFalse(await database.migrate_legacy_scope("10001", target))
+        self.assertIsNotNone(await database.get_server("10001", "旧服"))
+        self.assertIsNotNone(await database.get_server(target, "新服"))
+
     async def test_poll_results_update_status_and_only_success_writes_trend(self):
         database = await self.open_database()
         online = await database.add_server("100", "在线服", "online.example.com")

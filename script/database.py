@@ -431,6 +431,82 @@ class McDatabase:
             (scope_id,),
         )
 
+    async def migrate_legacy_scope(
+        self,
+        legacy_scope_id: str,
+        scope_id: str,
+    ) -> bool:
+        """首次访问群聊时，把旧纯群号 scope 原子迁移为统一会话键。"""
+        legacy_scope_id = str(legacy_scope_id)
+        scope_id = str(scope_id)
+        if not legacy_scope_id or legacy_scope_id == scope_id:
+            return False
+
+        async with self._transaction() as connection:
+            cursor = await connection.execute(
+                "SELECT next_id, last_cleanup FROM scopes WHERE scope_id = ?",
+                (legacy_scope_id,),
+            )
+            legacy_scope = await cursor.fetchone()
+            if legacy_scope is None:
+                return False
+
+            cursor = await connection.execute(
+                "SELECT 1 FROM scopes WHERE scope_id = ?",
+                (scope_id,),
+            )
+            if await cursor.fetchone() is not None:
+                logger.warning(
+                    "目标 scope 已存在，保留未迁移的旧 scope: %s -> %s",
+                    legacy_scope_id,
+                    scope_id,
+                )
+                return False
+
+            await connection.execute(
+                "INSERT INTO scopes(scope_id, next_id, last_cleanup) VALUES(?, ?, ?)",
+                (
+                    scope_id,
+                    int(legacy_scope["next_id"]),
+                    legacy_scope["last_cleanup"],
+                ),
+            )
+            await connection.execute(
+                """
+                INSERT INTO servers(
+                    scope_id, server_id, name, host, created_time,
+                    last_success_time, last_failed_time, failed_count
+                )
+                SELECT ?, server_id, name, host, created_time,
+                       last_success_time, last_failed_time, failed_count
+                FROM servers
+                WHERE scope_id = ?
+                """,
+                (scope_id, legacy_scope_id),
+            )
+            await connection.execute(
+                """
+                INSERT INTO trend_points(
+                    scope_id, server_id, bucket_start, bucket_minutes,
+                    max_online, sample_count
+                )
+                SELECT ?, server_id, bucket_start, bucket_minutes,
+                       max_online, sample_count
+                FROM trend_points
+                WHERE scope_id = ?
+                """,
+                (scope_id, legacy_scope_id),
+            )
+            await connection.execute(
+                "DELETE FROM scopes WHERE scope_id = ?",
+                (legacy_scope_id,),
+            )
+            await connection.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                (f"scope_migration:{legacy_scope_id}", scope_id),
+            )
+        return True
+
     async def get_all_servers(self, scope_id: str) -> dict[str, dict[str, Any]]:
         async with self._operation_lock:
             cursor = await self.connection.execute(
