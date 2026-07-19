@@ -8,7 +8,7 @@
 
 ## 当前状态
 
-- 当前插件版本：`v2.5.0`。
+- 当前插件版本：`v2.6.0`。
 - SQLite schema：`5`。
 - 项目当前未声明所属 Git 仓库地址；`metadata.yaml` 的 `repo` 保持为空，避免关联旧项目更新。
 - 数据目录：`data/plugin_data/astrbot_mcgetter/`。
@@ -83,5 +83,5 @@
 - 单元测试：`python3 -m unittest discover -s tests -v`
 - 静态检查：`ruff check main.py script tests`
 - 覆盖数据库、迁移、共享配置、命令、采样生命周期、参数和 PNG 渲染。
-- CI 使用 Python 3.10/3.12，并检查依赖、115 项测试、Ruff、编译和 16 MB 市场包上限；当前 Git 归档约 2.8 MiB。
+- CI 使用 Python 3.10/3.12，并检查依赖、131 项测试、Ruff、编译和 16 MB 市场包上限；当前 Git 归档约 2.8 MiB。
 - 真实 AstrBot 加载、权限、平台消息和热重载仍需外部测试环境。

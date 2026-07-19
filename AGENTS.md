@@ -15,7 +15,7 @@
 
 ## 项目约束
 
-- 这是 AstrBot 的 Minecraft Java 服务器状态查询插件，当前插件版本为 `v2.5.0`，SQLite schema 版本为 `5`。
+- 这是 AstrBot 的 Minecraft Java 服务器状态查询插件，当前插件版本为 `v2.6.0`，SQLite schema 版本为 `5`。
 - `main.py` 中的命令名称、参数语义和权限是用户可见契约；未获明确授权时保持兼容。
 - `/mc`、`/mcdata` 可按唯一名称片段查询；ID 和完整名称优先，多结果必须拒绝执行。`/mcget`、`/mcdel`、`/mcup` 保持精确名称或 ID 语义。
 - `_conf_schema.json` 的主群/子群关系以 AstrBot 配置为唯一事实源，不得再镜像 SQLite 关系表；同一关系只在同一平台适配器实例内共享。

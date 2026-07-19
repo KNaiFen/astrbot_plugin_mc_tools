@@ -2,6 +2,8 @@
 
 ## 未发布
 
+## v2.6.0 - 2026-07-20
+
 ### 跨群共享
 
 - 新增 AstrBot WebUI `template_list` 配置，可设置多套主群及其子群；共享关系按平台适配器实例隔离，SQLite schema 保持 v5。

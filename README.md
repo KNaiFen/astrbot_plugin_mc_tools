@@ -2,7 +2,7 @@
 
 适用于 AstrBot 的 Minecraft Java 服务器实时状态与在线人数趋势插件。`/mc` 使用多行文字查询当前状态，`/mcdata` 使用按图宽聚合的时间序列曲线展示历史人数和服务器故障区间。
 
-当前版本：`v2.5.0`，完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：`v2.6.0`，完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 功能概览
 
