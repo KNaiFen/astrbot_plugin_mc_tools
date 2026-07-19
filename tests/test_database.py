@@ -230,6 +230,46 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gaps[0].start_time, 12_345)
         self.assertIsNone(gaps[0].end_time)
 
+    async def test_pausing_scope_closes_open_gap_without_writing_population(self):
+        database = await self.open_database()
+        with patch("script.database.time.time", return_value=0):
+            child = await database.add_server("child", "子群服", "child.example.com")
+            active = await database.add_server(
+                "active",
+                "独立服",
+                "active.example.com",
+            )
+        await database.record_poll_results(
+            [("child", child["id"], None), ("active", active["id"], None)],
+            timestamp=100,
+        )
+
+        closed = await database.close_open_gaps_for_scopes(
+            {"child", "missing"},
+            timestamp=200,
+        )
+        closed_again = await database.close_open_gaps_for_scopes(
+            {"child"},
+            timestamp=300,
+        )
+
+        self.assertEqual(closed, 1)
+        self.assertEqual(closed_again, 0)
+        child_gaps = await database.get_trend_gaps("child", child["id"], 0, 400)
+        active_gaps = await database.get_trend_gaps("active", active["id"], 0, 400)
+        self.assertEqual(
+            [(gap.start_time, gap.end_time) for gap in child_gaps],
+            [(100, 200)],
+        )
+        self.assertEqual(
+            [(gap.start_time, gap.end_time) for gap in active_gaps],
+            [(100, None)],
+        )
+        self.assertEqual(
+            await database.get_trend_points("child", child["id"], 0, 400),
+            [],
+        )
+
     async def test_twenty_nine_minute_gap_survives_old_data_compaction(self):
         now = 50 * DAY_SECONDS
         database = await self.open_database(now=now)

@@ -11,7 +11,7 @@ from astrbot.api.star import Context, Star, StarTools
 
 from .script.database import MAX_SERVERS_PER_SCOPE, McDatabase
 from .script.get_server_info import get_server_status
-from .script.group_sharing import GroupSharingResolver
+from .script.group_sharing import GroupSharingResolver, ScopeAccess
 from .script.mcdata_args import RangeParseError, parse_mcdata_arguments
 from .script.server_address import ServerAddressError, parse_server_address
 from .script.server_match import (
@@ -83,6 +83,7 @@ class MyPlugin(Star):
         self._query_semaphore: asyncio.Semaphore | None = None
         self._last_compaction_hour: int | None = None
         self._resolved_scope_ids: set[str] = set()
+        self._paused_child_scope_ids: set[str] = set()
         self._lifecycle_lock = asyncio.Lock()
 
     async def initialize(self) -> None:
@@ -104,6 +105,7 @@ class MyPlugin(Star):
                 self._query_semaphore = asyncio.Semaphore(MAX_QUERY_CONCURRENCY)
                 self._last_compaction_hour = None
                 self._resolved_scope_ids.clear()
+                self._paused_child_scope_ids.clear()
                 self._database = database
                 self._trend_task = asyncio.create_task(
                     self._sampling_loop(),
@@ -133,6 +135,7 @@ class MyPlugin(Star):
             if database is not None:
                 await database.close()
             self._resolved_scope_ids.clear()
+            self._paused_child_scope_ids.clear()
             logger.info("MCGetter 后台任务和 SQLite 连接已关闭")
 
     @property
@@ -163,24 +166,74 @@ class MyPlugin(Star):
             raise RuntimeError("当前消息事件缺少可用于隔离私聊数据的稳定会话 ID")
         return f"session:{platform_key}:private:{private_key}", None
 
-    async def _scope_id(self, event: AstrMessageEvent) -> str:
-        scope_id, legacy_group_scope = self._scope_identity(event)
-        if scope_id in self._resolved_scope_ids:
-            return scope_id
+    @staticmethod
+    def _platform_identity(event: AstrMessageEvent, raw_scope_id: str) -> str:
+        get_platform_id = getattr(event, "get_platform_id", None)
+        platform_id = str(
+            get_platform_id() if callable(get_platform_id) else ""
+        ).strip()
+        if platform_id:
+            return platform_id
+        if raw_scope_id.startswith("session:"):
+            return raw_scope_id[len("session:") :].split(":", 1)[0]
+        return "unknown-platform"
 
-        if legacy_group_scope:
+    async def _migrate_scope_once(
+        self,
+        legacy_scope_id: str | None,
+        scope_id: str,
+    ) -> None:
+        if scope_id in self._resolved_scope_ids:
+            return
+        if legacy_scope_id:
             migrated = await self.database.migrate_legacy_scope(
-                legacy_group_scope,
+                legacy_scope_id,
                 scope_id,
             )
             if migrated:
                 logger.info(
                     "已迁移旧群聊 scope: %s -> %s",
-                    legacy_group_scope,
+                    legacy_scope_id,
                     scope_id,
                 )
         self._resolved_scope_ids.add(scope_id)
-        return scope_id
+
+    async def _scope_access(self, event: AstrMessageEvent) -> ScopeAccess:
+        raw_scope_id, group_id = self._scope_identity(event)
+        await self._migrate_scope_once(group_id, raw_scope_id)
+        access = self._group_sharing.resolve(
+            raw_scope_id=raw_scope_id,
+            group_id=group_id,
+            platform_id=self._platform_identity(event, raw_scope_id),
+        )
+        if access.is_child:
+            await self._migrate_scope_once(
+                access.main_group_id,
+                access.data_scope_id,
+            )
+        return access
+
+    async def _scope_id(self, event: AstrMessageEvent) -> str:
+        return (await self._scope_access(event)).data_scope_id
+
+    def _child_main_group(self, event: AstrMessageEvent) -> str | None:
+        return self._group_sharing.main_group_for(event.get_group_id())
+
+    @staticmethod
+    def _child_readonly_message(main_group_id: str) -> str:
+        return (
+            f"当前群是主群 {main_group_id} 的只读子群，"
+            "共享服务器只能在主群中管理。"
+        )
+
+    @staticmethod
+    def _empty_scope_message(access: ScopeAccess) -> str:
+        if access.is_child:
+            return (
+                f"主群 {access.main_group_id} 尚未配置服务器，"
+                "请在主群使用 /mcadd 添加。"
+            )
+        return "请先使用 /mcadd 添加服务器"
 
     @staticmethod
     def _seconds_until_next_minute(now: float) -> float:
@@ -280,13 +333,27 @@ class MyPlugin(Star):
 
         async with lock:
             targets = await self.database.get_all_server_targets()
+            sampled_at = int(time.time())
+            child_scope_ids = {
+                str(target["scope_id"])
+                for target in targets
+                if self._group_sharing.is_child_scope_id(str(target["scope_id"]))
+            }
+            newly_paused = child_scope_ids - self._paused_child_scope_ids
+            if newly_paused:
+                await self.database.close_open_gaps_for_scopes(
+                    newly_paused,
+                    timestamp=sampled_at,
+                )
+                self._paused_child_scope_ids.update(newly_paused)
+
             host_map: dict[str, list[dict[str, Any]]] = {}
             for target in targets:
+                if str(target["scope_id"]) in child_scope_ids:
+                    continue
                 host = str(target.get("host") or "").strip()
                 if host:
                     host_map.setdefault(host, []).append(target)
-
-            sampled_at = int(time.time())
 
             host_results_by_name: dict[str, int | None] = {}
             worker_count = min(MAX_QUERY_CONCURRENCY, len(host_map))
@@ -370,10 +437,11 @@ class MyPlugin(Star):
     ) -> Optional[MessageEventResult]:
         """查询全部或指定服务器的当前在线状态。"""
         try:
-            scope_id = await self._scope_id(event)
+            access = await self._scope_access(event)
+            scope_id = access.data_scope_id
             servers = await self.database.get_all_servers(scope_id)
             if not servers:
-                yield event.plain_result("请先使用 /mcadd 添加服务器")
+                yield event.plain_result(self._empty_scope_message(access))
                 return
 
             single_server = identifier is not None
@@ -451,7 +519,9 @@ class MyPlugin(Star):
                 status_lines.append(
                     f"另有 {omitted_servers} 个服务器未显示，请使用 /mc <ID> 单独查询"
                 )
-            deleted_servers = await self.database.cleanup_stale_servers(scope_id)
+            deleted_servers = []
+            if not access.is_child:
+                deleted_servers = await self.database.cleanup_stale_servers(scope_id)
             yield event.plain_result("\n".join(status_lines))
             if deleted_servers:
                 yield event.plain_result(self._format_cleanup_message(deleted_servers))
@@ -469,6 +539,13 @@ class MyPlugin(Star):
         force: bool = False,
     ) -> MessageEventResult:
         try:
+            main_group_id = self._child_main_group(event)
+            if main_group_id is not None:
+                yield event.plain_result(
+                    self._child_readonly_message(main_group_id)
+                )
+                return
+
             try:
                 normalized_name = self._normalize_server_name(name)
                 normalized_host = parse_server_address(host).value
@@ -533,6 +610,13 @@ class MyPlugin(Star):
         identifier: str,
     ) -> MessageEventResult:
         try:
+            main_group_id = self._child_main_group(event)
+            if main_group_id is not None:
+                yield event.plain_result(
+                    self._child_readonly_message(main_group_id)
+                )
+                return
+
             deleted = await self.database.delete_server(
                 await self._scope_id(event),
                 str(identifier),
@@ -578,6 +662,13 @@ class MyPlugin(Star):
         new_host: Optional[str] = None,
     ) -> MessageEventResult:
         try:
+            main_group_id = self._child_main_group(event)
+            if main_group_id is not None:
+                yield event.plain_result(
+                    self._child_readonly_message(main_group_id)
+                )
+                return
+
             if not new_name and not new_host:
                 yield event.plain_result("请提供要更新的信息（新名称或新地址）")
                 return
@@ -617,9 +708,13 @@ class MyPlugin(Star):
     @filter.command("mclist")
     async def mclist(self, event: AstrMessageEvent) -> MessageEventResult:
         try:
-            servers = await self.database.get_all_servers(await self._scope_id(event))
+            access = await self._scope_access(event)
+            servers = await self.database.get_all_servers(access.data_scope_id)
             if not servers:
-                yield event.plain_result("没有保存的服务器")
+                if access.is_child:
+                    yield event.plain_result(self._empty_scope_message(access))
+                else:
+                    yield event.plain_result("没有保存的服务器")
                 return
             lines = ["当前保存的服务器列表:"]
             lines.extend(
@@ -639,6 +734,13 @@ class MyPlugin(Star):
     @filter.command("mccleanup")
     async def mccleanup(self, event: AstrMessageEvent) -> MessageEventResult:
         try:
+            main_group_id = self._child_main_group(event)
+            if main_group_id is not None:
+                yield event.plain_result(
+                    self._child_readonly_message(main_group_id)
+                )
+                return
+
             deleted = await self.database.cleanup_stale_servers(
                 await self._scope_id(event)
             )
@@ -676,10 +778,11 @@ class MyPlugin(Star):
     ) -> Optional[MessageEventResult]:
         """输出全部或指定服务器在固定时间窗口内的在线人数趋势图。"""
         try:
-            scope_id = await self._scope_id(event)
+            access = await self._scope_access(event)
+            scope_id = access.data_scope_id
             servers = await self.database.get_all_servers(scope_id)
             if not servers:
-                yield event.plain_result("当前群无已配置服务器，请先使用 /mcadd 添加。")
+                yield event.plain_result(self._empty_scope_message(access))
                 return
 
             try:

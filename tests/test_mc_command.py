@@ -247,12 +247,28 @@ def make_database_mock():
         delete_server=AsyncMock(return_value=None),
         update_server=AsyncMock(return_value=None),
         migrate_legacy_scope=AsyncMock(return_value=False),
+        close_open_gaps_for_scopes=AsyncMock(return_value=0),
         record_poll_results=AsyncMock(),
         cleanup_stale_servers=AsyncMock(return_value=[]),
         compact=AsyncMock(),
         get_trend_points=AsyncMock(return_value=[]),
         get_trend_gaps=AsyncMock(return_value=[]),
         close=AsyncMock(),
+    )
+
+
+def configure_group_sharing(plugin, main_group_id="10000", child_group_ids=None):
+    plugin._group_sharing = MAIN.GroupSharingResolver.from_config(
+        {
+            "shared_group_sets": [
+                {
+                    "__template_key": "main_group",
+                    "enabled": True,
+                    "main_group_id": main_group_id,
+                    "child_group_ids": child_group_ids or ["10001"],
+                }
+            ]
+        }
     )
 
 
@@ -266,6 +282,8 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._query_semaphore = None
         self.plugin._last_compaction_hour = None
         self.plugin._resolved_scope_ids = set()
+        self.plugin._paused_child_scope_ids = set()
+        self.plugin._group_sharing = MAIN.GroupSharingResolver()
         self.event = FakeEvent()
 
     async def test_all_servers_return_one_sorted_text_message_without_player_names(self):
@@ -452,6 +470,78 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
         )
         self.plugin.database.get_all_servers.assert_not_awaited()
 
+    async def test_child_read_commands_use_main_scope_without_cleanup(self):
+        configure_group_sharing(self.plugin)
+        main_scope = "session:adapter-a:GroupMessage:10000"
+        server = {"id": 9, "name": "主服", "host": "main.example.com"}
+        self.plugin.database.get_all_servers.return_value = {"9": server}
+        self.plugin.database.get_server.return_value = server
+        self.plugin._query_and_record_server = AsyncMock(
+            return_value={"plays_online": 2, "players_list": []}
+        )
+
+        mc_results = await collect_results(self.plugin.mcgetter(self.event))
+        list_results = await collect_results(self.plugin.mclist(self.event))
+        get_results = await collect_results(self.plugin.mcget(self.event, "9"))
+
+        self.assertEqual(mc_results, ["[9]主服: 2 人在线"])
+        self.assertIn("ID: 9, 名称: 主服", list_results[0])
+        self.assertEqual(get_results, ["主服 (ID: 9) 的地址是:", "main.example.com"])
+        self.plugin._query_and_record_server.assert_awaited_once_with(
+            host="main.example.com",
+            server_id="9",
+            scope_id=main_scope,
+            include_players=False,
+        )
+        self.assertEqual(
+            self.plugin.database.get_all_servers.await_args_list,
+            [call(main_scope), call(main_scope)],
+        )
+        self.plugin.database.get_server.assert_awaited_once_with(main_scope, "9")
+        self.plugin.database.cleanup_stale_servers.assert_not_awaited()
+
+    async def test_child_empty_scope_points_to_main_group(self):
+        configure_group_sharing(self.plugin)
+
+        results = await collect_results(self.plugin.mcgetter(self.event))
+
+        self.assertEqual(
+            results,
+            ["主群 10000 尚未配置服务器，请在主群使用 /mcadd 添加。"],
+        )
+
+    async def test_child_management_commands_reject_before_side_effects(self):
+        configure_group_sharing(self.plugin)
+        self.plugin._query_server_status = AsyncMock()
+        expected = "当前群是主群 10000 的只读子群，共享服务器只能在主群中管理。"
+
+        with patch.object(MAIN, "parse_server_address") as parse_address:
+            results = [
+                await collect_results(
+                    self.plugin.mcadd(self.event, "新服", "new.example.com")
+                ),
+                await collect_results(self.plugin.mcdel(self.event, "1")),
+                await collect_results(
+                    self.plugin.mcup(
+                        self.event,
+                        "1",
+                        "新名称",
+                        "updated.example.com",
+                    )
+                ),
+                await collect_results(self.plugin.mccleanup(self.event)),
+            ]
+
+        self.assertEqual(results, [[expected], [expected], [expected], [expected]])
+        parse_address.assert_not_called()
+        self.plugin._query_server_status.assert_not_awaited()
+        self.plugin.database.migrate_legacy_scope.assert_not_awaited()
+        self.plugin.database.get_server_count.assert_not_awaited()
+        self.plugin.database.add_server.assert_not_awaited()
+        self.plugin.database.delete_server.assert_not_awaited()
+        self.plugin.database.update_server.assert_not_awaited()
+        self.plugin.database.cleanup_stale_servers.assert_not_awaited()
+
     async def test_all_server_output_is_capped_with_clear_summary(self):
         servers = {
             str(index): {
@@ -577,12 +667,47 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._query_semaphore = None
         self.plugin._last_compaction_hour = None
         self.plugin._resolved_scope_ids = set()
+        self.plugin._paused_child_scope_ids = set()
+        self.plugin._group_sharing = MAIN.GroupSharingResolver()
         self.event = FakeEvent()
         self.servers = {
             "2": {"id": 2, "name": "二号服", "host": "two.example.com"},
             "9": {"id": 9, "name": "九号服", "host": "nine.example.com"},
         }
         self.plugin.database.get_all_servers.return_value = self.servers
+
+    async def test_child_history_uses_main_scope(self):
+        configure_group_sharing(self.plugin)
+        main_scope = "session:adapter-a:GroupMessage:10000"
+        self.plugin.database.get_trend_points.return_value = [
+            types.SimpleNamespace(
+                timestamp=99_000,
+                count=4,
+                resolution_minutes=10,
+            )
+        ]
+
+        with (
+            patch.object(MAIN.time, "time", return_value=100_000),
+            patch.object(MAIN, "generate_trend_chart_image", return_value="chart"),
+        ):
+            results = await collect_results(self.plugin.mcdata(self.event, "9"))
+
+        self.assertEqual(results, [["chart"]])
+        self.plugin.database.get_all_servers.assert_awaited_once_with(main_scope)
+        self.plugin.database.get_trend_points.assert_awaited_once_with(
+            main_scope,
+            9,
+            13_600,
+            100_000,
+            interval_seconds=120,
+        )
+        self.plugin.database.get_trend_gaps.assert_awaited_once_with(
+            main_scope,
+            9,
+            13_600,
+            100_000,
+        )
 
     async def test_default_window_renders_only_servers_with_data(self):
         async def trend_points(_scope, server_id, _start, _end, **_kwargs):
@@ -921,6 +1046,8 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._query_semaphore = None
         self.plugin._last_compaction_hour = None
         self.plugin._resolved_scope_ids = set()
+        self.plugin._paused_child_scope_ids = set()
+        self.plugin._group_sharing = MAIN.GroupSharingResolver()
 
     def test_minute_alignment(self):
         self.assertEqual(self.plugin._seconds_until_next_minute(120.0), 60.0)
@@ -947,6 +1074,62 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
             [("100", 1, 7), ("200", 8, 7), ("100", 2, 3)],
             timestamp=600,
         )
+
+    async def test_shared_child_scope_is_paused_and_resumes_when_unlinked(self):
+        configure_group_sharing(self.plugin)
+        child_scope = "session:adapter-a:GroupMessage:10001"
+        main_scope = "session:adapter-a:GroupMessage:10000"
+        self.plugin.database.get_all_server_targets.return_value = [
+            {"scope_id": child_scope, "id": 1, "host": "same.example.com"},
+            {"scope_id": main_scope, "id": 9, "host": "same.example.com"},
+            {"scope_id": "legacy", "id": 2, "host": "other.example.com"},
+        ]
+        self.plugin._query_server_status = AsyncMock(return_value={"plays_online": 5})
+
+        with patch.object(MAIN.time, "time", return_value=600):
+            await self.plugin._sample_all_servers()
+
+        self.plugin.database.close_open_gaps_for_scopes.assert_awaited_once_with(
+            {child_scope},
+            timestamp=600,
+        )
+        self.plugin.database.record_poll_results.assert_awaited_once_with(
+            [(main_scope, 9, 5), ("legacy", 2, 5)],
+            timestamp=600,
+        )
+
+        self.plugin._group_sharing = MAIN.GroupSharingResolver()
+        self.plugin.database.record_poll_results.reset_mock()
+        self.plugin.database.close_open_gaps_for_scopes.reset_mock()
+        with patch.object(MAIN.time, "time", return_value=660):
+            await self.plugin._sample_all_servers()
+
+        self.plugin.database.close_open_gaps_for_scopes.assert_not_awaited()
+        self.plugin.database.record_poll_results.assert_awaited_once_with(
+            [
+                (child_scope, 1, 5),
+                (main_scope, 9, 5),
+                ("legacy", 2, 5),
+            ],
+            timestamp=660,
+        )
+
+    async def test_legacy_child_scope_is_excluded_from_sampling(self):
+        configure_group_sharing(self.plugin)
+        self.plugin.database.get_all_server_targets.return_value = [
+            {"scope_id": "10001", "id": 1, "host": "old.example.com"},
+        ]
+        self.plugin._query_server_status = AsyncMock()
+
+        with patch.object(MAIN.time, "time", return_value=600):
+            await self.plugin._sample_all_servers()
+
+        self.plugin.database.close_open_gaps_for_scopes.assert_awaited_once_with(
+            {"10001"},
+            timestamp=600,
+        )
+        self.plugin._query_server_status.assert_not_awaited()
+        self.plugin.database.record_poll_results.assert_not_awaited()
 
     async def test_sampling_uses_fixed_worker_pool_for_many_hosts(self):
         self.plugin.database.get_all_server_targets.return_value = [
@@ -1119,6 +1302,40 @@ class ScopeIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.plugin = MAIN.MyPlugin.__new__(MAIN.MyPlugin)
         self.plugin._database = make_database_mock()
         self.plugin._resolved_scope_ids = set()
+        self.plugin._paused_child_scope_ids = set()
+        self.plugin._group_sharing = MAIN.GroupSharingResolver()
+
+    async def test_child_scope_routes_to_main_and_migrates_both_once(self):
+        configure_group_sharing(self.plugin)
+        raw_child_scope = "session:adapter-a:GroupMessage:10001"
+        main_scope = "session:adapter-a:GroupMessage:10000"
+
+        first = await self.plugin._scope_access(FakeEvent())
+        second = await self.plugin._scope_access(FakeEvent())
+
+        self.assertTrue(first.is_child)
+        self.assertEqual(first.raw_scope_id, raw_child_scope)
+        self.assertEqual(first.data_scope_id, main_scope)
+        self.assertEqual(second, first)
+        self.assertEqual(
+            self.plugin.database.migrate_legacy_scope.await_args_list,
+            [call("10001", raw_child_scope), call("10000", main_scope)],
+        )
+
+    async def test_child_scope_sharing_stays_inside_each_adapter(self):
+        configure_group_sharing(self.plugin)
+
+        first = await self.plugin._scope_id(FakeEvent())
+        second = await self.plugin._scope_id(
+            FakeEvent(
+                origin="adapter-b:GroupMessage:10001",
+                platform_id="adapter-b",
+            )
+        )
+
+        self.assertEqual(first, "session:adapter-a:GroupMessage:10000")
+        self.assertEqual(second, "session:adapter-b:GroupMessage:10000")
+        self.assertNotEqual(first, second)
 
     async def test_same_group_id_on_different_adapters_is_isolated(self):
         first = FakeEvent(origin="adapter-a:GroupMessage:10001")

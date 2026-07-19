@@ -998,6 +998,32 @@ class McDatabase:
                 raise RuntimeError("更新服务器状态时记录数量异常")
         return True
 
+    async def close_open_gaps_for_scopes(
+        self,
+        scope_ids: Iterable[str],
+        *,
+        timestamp: int | None = None,
+    ) -> int:
+        """暂停 scope 采样前关闭开放故障，避免恢复后形成虚假长故障。"""
+        normalized_scope_ids = sorted(
+            {str(scope_id) for scope_id in scope_ids if str(scope_id)}
+        )
+        if not normalized_scope_ids:
+            return 0
+
+        closed_at = int(timestamp if timestamp is not None else time.time())
+        placeholders = ",".join("?" for _ in normalized_scope_ids)
+        async with self._transaction() as connection:
+            cursor = await connection.execute(
+                f"""
+                UPDATE trend_gaps
+                SET gap_end = MAX(?, last_failure_time)
+                WHERE scope_id IN ({placeholders}) AND gap_end IS NULL
+                """,
+                (closed_at, *normalized_scope_ids),
+            )
+            return max(0, int(cursor.rowcount))
+
     async def _record_failure_gap(
         self,
         connection: aiosqlite.Connection,
