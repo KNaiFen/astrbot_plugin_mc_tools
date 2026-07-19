@@ -36,6 +36,7 @@
 ## 验证要求
 
 - Python 改动至少执行：`python3 -m compileall -q main.py script tests`。
+- 提交前执行 `ruff check main.py script tests`，不得新增默认规则错误。
 - 存储逻辑改动需要覆盖临时目录中的读写、迁移、损坏恢复和并发场景。
 - 图片逻辑改动需要实际生成 PNG，并校验可解码、尺寸合理及关键文字不越界。
 - 命令或 AstrBot 接口改动应优先增加单元测试；能访问 AstrBot 运行环境时，再做插件加载、命令回复与热重载验证。

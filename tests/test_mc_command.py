@@ -4,6 +4,7 @@ import inspect
 import logging
 import sys
 import types
+import typing
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, call, patch
@@ -181,6 +182,51 @@ class FakeEvent:
 
 async def collect_results(generator):
     return [result async for result in generator]
+
+
+def astrbot_426_handler_params(handler):
+    """复刻 AstrBot 4.26.7 CommandFilter 对处理器签名的读取方式。"""
+    parameters = list(inspect.signature(handler).parameters.items())[2:]
+    return {
+        name: parameter.annotation
+        if parameter.default is inspect.Parameter.empty
+        else parameter.default
+        for name, parameter in parameters
+    }
+
+
+def astrbot_426_parse_params(handler, raw_params):
+    """覆盖本插件用到的 4.26.7 默认值、str 和 bool 转换分支。"""
+    result = {}
+    for index, (name, type_or_default) in enumerate(
+        astrbot_426_handler_params(handler).items()
+    ):
+        if index >= len(raw_params):
+            if (
+                isinstance(type_or_default, (type, types.UnionType))
+                or typing.get_origin(type_or_default) is typing.Union
+                or type_or_default is inspect.Parameter.empty
+            ):
+                raise ValueError("必要参数缺失")
+            result[name] = type_or_default
+            continue
+
+        raw = raw_params[index]
+        if type_or_default is None:
+            result[name] = int(raw) if raw.isdigit() else raw
+        elif isinstance(type_or_default, str):
+            result[name] = raw
+        elif isinstance(type_or_default, bool):
+            lowered = raw.lower()
+            if lowered in {"true", "yes", "1"}:
+                result[name] = True
+            elif lowered in {"false", "no", "0"}:
+                result[name] = False
+            else:
+                raise ValueError("参数必须是布尔值")
+        else:
+            result[name] = type_or_default(raw)
+    return result
 
 
 def make_database_mock():
@@ -914,6 +960,33 @@ class AstrBotCommandContractTests(unittest.TestCase):
             for parameter_name in parameter_names:
                 with self.subTest(method=method_name, parameter=parameter_name):
                     self.assertIs(signature.parameters[parameter_name].annotation, str)
+
+    def test_frozen_command_filter_rejects_missing_required_arguments(self):
+        for method_name in ("mcadd", "mcdel", "mcget", "mcup"):
+            with self.subTest(method=method_name):
+                with self.assertRaisesRegex(ValueError, "必要参数缺失"):
+                    astrbot_426_parse_params(
+                        getattr(MAIN.MyPlugin, method_name),
+                        [],
+                    )
+
+    def test_frozen_command_filter_preserves_optional_mcdata_compatibility(self):
+        empty = astrbot_426_parse_params(MAIN.MyPlugin.mcdata, [])
+        numeric = astrbot_426_parse_params(MAIN.MyPlugin.mcdata, ["14"])
+
+        self.assertEqual(empty, {"identifier": None, "time_range": None})
+        self.assertEqual(numeric, {"identifier": 14, "time_range": None})
+
+    def test_frozen_command_filter_parses_mcadd_force_boolean(self):
+        parsed = astrbot_426_parse_params(
+            MAIN.MyPlugin.mcadd,
+            ["主服", "example.com", "True"],
+        )
+
+        self.assertEqual(
+            parsed,
+            {"name": "主服", "host": "example.com", "force": True},
+        )
 
 
 if __name__ == "__main__":

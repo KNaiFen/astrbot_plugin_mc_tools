@@ -1,5 +1,7 @@
 # astrbot_mcgetter_enhanced
 
+[![CI](https://github.com/xiaoxi68/astrbot_mcgetter_enhanced/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaoxi68/astrbot_mcgetter_enhanced/actions/workflows/ci.yml)
+
 适用于 AstrBot 的 Minecraft Java 服务器状态与在线人数趋势插件。`/mc` 使用文字快速返回实时状态，`/mcdata` 使用点与平滑曲线展示历史趋势。
 
 当前版本：`v2.0.0`
@@ -151,6 +153,7 @@ scope 使用 AstrBot 的统一会话来源标识，群聊和私聊均按平台�
 ```bash
 python3 -m compileall -q main.py script tests
 python3 -m unittest discover -s tests -v
+ruff check main.py script tests
 ```
 
 仓库要求每个可独立验证的改动使用中文描述创建 Git 提交，详见 [AGENTS.md](AGENTS.md)。

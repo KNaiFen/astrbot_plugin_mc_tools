@@ -178,6 +178,7 @@ schema v1/v2 会在启动时原地升级到 v3：数据表和记录保持不变�
 ```bash
 python3 -m compileall -q main.py script tests
 python3 -m unittest discover -s tests -v
+ruff check main.py script tests
 ```
 
 当前测试覆盖：
@@ -192,6 +193,8 @@ python3 -m unittest discover -s tests -v
 - `/mcdata` 默认值、单位、大小写、ID 歧义、非法输入和 365 天边界。
 - 21 点最近邻、缺口、防过冲、北京时间、标签间距和 PNG 解码。
 - 10 分钟桶短窗口唯一匹配、真实缺桶断线、长窗口降采样连续性和重复日期过滤。
+- AstrBot 4.26.7 冻结命令参数规则、必填缺参、`/mcdata 14` 默认值转换和布尔参数。
+- GitHub Actions 在 Python 3.10/3.12 执行依赖、测试、Ruff、编译和 16 MB 包体积门禁。
 
 ## 剩余风险
 
