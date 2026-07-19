@@ -198,10 +198,60 @@ def calculate_gap_threshold(
     )
 
 
+def normalize_gap_ranges(
+    gap_ranges: Sequence[tuple[int, int | None]],
+    *,
+    start_time: int,
+    end_time: int,
+) -> list[tuple[int, int]]:
+    normalized: list[tuple[int, int]] = []
+    for raw_start, raw_end in gap_ranges:
+        gap_start = max(int(start_time), int(raw_start))
+        gap_end = min(
+            int(end_time),
+            int(raw_end) if raw_end is not None else int(end_time),
+        )
+        if gap_end > gap_start:
+            normalized.append((gap_start, gap_end))
+
+    merged: list[tuple[int, int]] = []
+    for gap_start, gap_end in sorted(normalized):
+        if merged and gap_start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], gap_end))
+        else:
+            merged.append((gap_start, gap_end))
+    return merged
+
+
+def filter_points_in_gaps(
+    points: Sequence[TrendSeriesPoint],
+    gap_ranges: Sequence[tuple[int, int]],
+) -> list[TrendSeriesPoint]:
+    if not gap_ranges:
+        return list(points)
+
+    visible: list[TrendSeriesPoint] = []
+    gap_index = 0
+    for point in points:
+        while (
+            gap_index < len(gap_ranges)
+            and gap_ranges[gap_index][1] <= point.timestamp
+        ):
+            gap_index += 1
+        if (
+            gap_index < len(gap_ranges)
+            and gap_ranges[gap_index][0] <= point.timestamp < gap_ranges[gap_index][1]
+        ):
+            continue
+        visible.append(point)
+    return visible
+
+
 def split_series_on_gaps(
     points: Sequence[TrendSeriesPoint],
     *,
     interval_seconds: int,
+    explicit_gaps: Sequence[tuple[int, int]] = (),
 ) -> list[list[TrendSeriesPoint]]:
     if not points:
         return []
@@ -210,13 +260,26 @@ def split_series_on_gaps(
         interval_seconds=interval_seconds,
     )
     runs: list[list[TrendSeriesPoint]] = [[points[0]]]
+    gap_index = 0
     for previous, point in zip(points, points[1:]):
+        while (
+            gap_index < len(explicit_gaps)
+            and explicit_gaps[gap_index][1] <= previous.timestamp
+        ):
+            gap_index += 1
+        crosses_explicit_gap = (
+            gap_index < len(explicit_gaps)
+            and explicit_gaps[gap_index][0] < point.timestamp
+            and explicit_gaps[gap_index][1] > previous.timestamp
+        )
         source_threshold = (
             max(previous.resolution_minutes, point.resolution_minutes)
             * 60
             * 6
         )
-        if point.timestamp - previous.timestamp > max(threshold, source_threshold):
+        if crosses_explicit_gap or (
+            point.timestamp - previous.timestamp > max(threshold, source_threshold)
+        ):
             runs.append([])
         runs[-1].append(point)
     return runs
@@ -387,6 +450,7 @@ def generate_trend_chart_image(
     end_time: int,
     range_label: str | None = None,
     interval_seconds: int | None = None,
+    gap_ranges: Sequence[tuple[int, int | None]] = (),
     width: int = DEFAULT_CHART_WIDTH,
     height: int = DEFAULT_CHART_HEIGHT,
 ) -> str:
@@ -411,6 +475,12 @@ def generate_trend_chart_image(
         end_time,
         interval_seconds=display_interval,
     )
+    explicit_gaps = normalize_gap_ranges(
+        gap_ranges,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    series = filter_points_in_gaps(series, explicit_gaps)
     real_maximum = max((point.count for point in series), default=0)
     valid_count = len(series)
     ticks, y_maximum = nice_y_ticks(real_maximum)
@@ -505,6 +575,7 @@ def generate_trend_chart_image(
     runs = split_series_on_gaps(
         series,
         interval_seconds=display_interval,
+        explicit_gaps=explicit_gaps,
     )
     for run in runs:
         if len(run) >= 2:

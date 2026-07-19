@@ -245,6 +245,7 @@ def make_database_mock():
         cleanup_stale_servers=AsyncMock(return_value=[]),
         compact=AsyncMock(),
         get_trend_points=AsyncMock(return_value=[]),
+        get_trend_gaps=AsyncMock(return_value=[]),
         close=AsyncMock(),
     )
 
@@ -539,6 +540,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
             end_time=100_000,
             range_label="24 小时",
             interval_seconds=120,
+            gap_ranges=[],
         )
 
     async def test_numeric_argument_selects_server_when_id_exists(self):
@@ -563,6 +565,42 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
             13_600,
             100_000,
             interval_seconds=120,
+        )
+
+    async def test_failure_intervals_are_passed_to_renderer(self):
+        server = self.servers["9"]
+        self.plugin.database.get_server.return_value = server
+        self.plugin.database.get_trend_points.return_value = [
+            types.SimpleNamespace(timestamp=50_000, count=5, resolution_minutes=30)
+        ]
+        self.plugin.database.get_trend_gaps.return_value = [
+            types.SimpleNamespace(
+                start_time=40_000,
+                end_time=41_740,
+                failure_count=29,
+            )
+        ]
+
+        with (
+            patch.object(MAIN.time, "time", return_value=100_000),
+            patch.object(
+                MAIN,
+                "generate_trend_chart_image",
+                return_value="chart",
+            ) as render,
+        ):
+            results = await collect_results(self.plugin.mcdata(self.event, "9"))
+
+        self.assertEqual(results, [["chart"]])
+        self.plugin.database.get_trend_gaps.assert_awaited_once_with(
+            TEST_SCOPE_ID,
+            9,
+            13_600,
+            100_000,
+        )
+        self.assertEqual(
+            render.call_args.kwargs["gap_ranges"],
+            [(40_000, 41_740)],
         )
 
     async def test_numeric_argument_is_all_server_hours_when_id_is_absent(self):
@@ -594,6 +632,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(render_call.kwargs["end_time"], 100_000)
             self.assertEqual(render_call.kwargs["range_label"], "14 小时")
             self.assertEqual(render_call.kwargs["interval_seconds"], 120)
+            self.assertEqual(render_call.kwargs["gap_ranges"], [])
 
     async def test_all_server_render_failure_does_not_hide_other_images(self):
         self.plugin.database.get_trend_points.return_value = [
@@ -664,6 +703,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
             end_time=100_000,
             range_label="24 小时",
             interval_seconds=120,
+            gap_ranges=[],
         )
 
     async def test_invalid_or_oversized_range_is_not_silently_clamped(self):

@@ -10,13 +10,16 @@ from PIL import Image, ImageDraw
 from script.trend_chart import (
     AXIS_CANDIDATE_COUNT,
     BUNDLED_FONT_PATH,
+    TrendSeriesPoint,
     _load_font,
     aggregate_history_max,
     build_target_timestamps,
     calculate_query_interval,
     format_axis_timestamp,
+    filter_points_in_gaps,
     generate_trend_chart_image,
     max_data_points_for_width,
+    normalize_gap_ranges,
     select_marker_points,
     select_time_labels,
     should_show_points,
@@ -101,6 +104,37 @@ class TrendChartTests(unittest.TestCase):
         runs = split_series_on_gaps(series, interval_seconds=60)
 
         self.assertEqual([len(run) for run in runs], [11, 11])
+
+    def test_explicit_twenty_nine_minute_gap_breaks_coarse_old_series(self):
+        series = [
+            TrendSeriesPoint(
+                timestamp=15 * 60 + index * 30 * 60,
+                count=index % 5,
+                resolution_minutes=30,
+            )
+            for index in range(8)
+        ]
+        gaps = normalize_gap_ranges(
+            [(60 * 60, 60 * 60 + 29 * 60)],
+            start_time=0,
+            end_time=4 * 60 * 60,
+        )
+        visible = filter_points_in_gaps(series, gaps)
+
+        inferred_runs = split_series_on_gaps(
+            visible,
+            interval_seconds=15 * 60,
+        )
+        explicit_runs = split_series_on_gaps(
+            visible,
+            interval_seconds=15 * 60,
+            explicit_gaps=gaps,
+        )
+
+        self.assertEqual(gaps, [(3600, 5340)])
+        self.assertNotIn(4500, {point.timestamp for point in visible})
+        self.assertEqual(len(inferred_runs), 1)
+        self.assertEqual(len(explicit_runs), 2)
 
     def test_legacy_hourly_observations_remain_connected(self):
         legacy_hourly = [

@@ -717,6 +717,16 @@ class MyPlugin(Star):
                     history.append((point.timestamp, point.count, resolution))
                 if not history:
                     continue
+                gaps = await self.database.get_trend_gaps(
+                    scope_id,
+                    server["id"],
+                    start_time,
+                    end_time,
+                )
+                gap_ranges = [
+                    (gap.start_time, gap.end_time)
+                    for gap in gaps
+                ]
                 has_history = True
                 try:
                     image_base64 = await asyncio.to_thread(
@@ -727,6 +737,7 @@ class MyPlugin(Star):
                         end_time=end_time,
                         range_label=request.duration.label,
                         interval_seconds=query_interval,
+                        gap_ranges=gap_ranges,
                     )
                 except Exception as exc:
                     logger.exception(
