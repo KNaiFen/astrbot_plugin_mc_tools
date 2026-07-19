@@ -50,14 +50,14 @@ data/plugin_data/astrbot_mcgetter/
 ```text
 /mc
 
-ID: 1 一号服：12 人在线
-ID: 2 二号服：无法连接
+[1]一号服: 12 人在线
+[2]二号服: 无法连接
 ```
 
 ```text
 /mc 9
 
-ID: 9 九号服：2 人在线
+[9]九号服: 2 人在线
 在线玩家：Alice、Bob
 ```
 

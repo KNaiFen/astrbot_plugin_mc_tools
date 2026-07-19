@@ -280,7 +280,7 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             results,
-            ["ID: 2 二号服：3 人在线\nID: 9 九号服：无法连接"],
+            ["[2]二号服: 3 人在线\n[9]九号服: 无法连接"],
         )
         self.assertEqual(
             self.plugin._query_and_record_server.await_args_list,
@@ -311,7 +311,7 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
 
         results = await collect_results(self.plugin.mcgetter(self.event, "9"))
 
-        self.assertEqual(results, ["ID: 9 九号服：2 人在线\n在线玩家：Alice、Bob"])
+        self.assertEqual(results, ["[9]九号服: 2 人在线\n在线玩家：Alice、Bob"])
         self.plugin._query_and_record_server.assert_awaited_once_with(
             host="nine.example.com",
             server_id="9",
@@ -346,7 +346,7 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             results,
-            ["ID: 2 二号服：2 人在线\nID: 9 九号服：2 人在线"],
+            ["[2]二号服: 2 人在线\n[9]九号服: 2 人在线"],
         )
 
     async def test_single_server_reports_hidden_player_list(self):
@@ -361,7 +361,7 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             results,
-            ["ID: 9 九号服：4 人在线\n在线玩家：服务器未提供玩家名单"],
+            ["[9]九号服: 4 人在线\n在线玩家：服务器未提供玩家名单"],
         )
 
     async def test_unknown_server_returns_clear_message_without_query(self):

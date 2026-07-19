@@ -403,10 +403,10 @@ class MyPlugin(Star):
 
                 if status:
                     status_lines.append(
-                        f"ID: {server_id} {server_name}：{self._online_count(status) or 0} 人在线"
+                        f"[{server_id}]{server_name}: {self._online_count(status) or 0} 人在线"
                     )
                 else:
-                    status_lines.append(f"ID: {server_id} {server_name}：无法连接")
+                    status_lines.append(f"[{server_id}]{server_name}: 无法连接")
                 if single_server:
                     selected_status = status
 
