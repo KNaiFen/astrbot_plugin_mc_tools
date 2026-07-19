@@ -91,7 +91,7 @@ class TrendChartTests(unittest.TestCase):
 
         self.assertEqual(segment_ids, [0, 0, 1, 1])
 
-    def test_long_window_downsampling_keeps_continuous_source_segment(self):
+    def test_downsampling_keeps_eligible_source_segments_connected(self):
         history = [
             (index * 1800 + 900, index % 10, 30)
             for index in range(7 * 48)
@@ -103,9 +103,23 @@ class TrendChartTests(unittest.TestCase):
         self.assertEqual(len(valid), TARGET_POINT_COUNT)
         self.assertEqual({point.segment_id for point in valid}, {0})
 
+        legacy_hourly = [
+            (300 + index * 3600, index % 10, 10)
+            for index in range(24)
+        ]
+        legacy_sampled = resample_nearest(legacy_hourly, 0, 24 * 3600)
+        legacy_valid = [
+            point for point in legacy_sampled if point.count is not None
+        ]
+
+        self.assertGreater(len(legacy_valid), 2)
+        self.assertEqual({point.segment_id for point in legacy_valid}, {0})
+
     def test_monotone_curve_never_overshoots_adjacent_values(self):
         source = [(0.0, 0.0), (10.0, 100.0), (20.0, 90.0), (30.0, 200.0)]
-        curve = _monotone_curve_points(source, samples_per_segment=20)
+        curve = _monotone_curve_points(source)
+
+        self.assertEqual(len(curve), (len(source) - 1) * 32 + 1)
 
         for x, y in curve:
             segment = min(2, int(x // 10))

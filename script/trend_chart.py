@@ -115,12 +115,10 @@ def resample_nearest(
     source: list[_SourcePoint] = []
     segment_id = -1
     coverage_end: float | None = None
-    previous_resolution = 0
     for timestamp, count, resolution in source_values:
         half_bucket = resolution * 30
         coverage_start = timestamp - half_bucket
-        allowed_gap = 0 if resolution > 0 and previous_resolution > 0 else interval
-        if coverage_end is None or coverage_start > coverage_end + allowed_gap:
+        if coverage_end is None or coverage_start > coverage_end + interval:
             segment_id += 1
         coverage_end = max(
             float(timestamp + half_bucket),
@@ -129,7 +127,6 @@ def resample_nearest(
         source.append(
             _SourcePoint(timestamp, count, resolution, segment_id)
         )
-        previous_resolution = resolution
 
     sampled = [SampledPoint(target, None, None) for target in targets]
     candidates: list[tuple[float, int, int]] = []
@@ -246,38 +243,68 @@ def nice_y_ticks(maximum: int, *, target_intervals: int = 5) -> tuple[list[int],
 def _monotone_curve_points(
     points: Sequence[tuple[float, float]],
     *,
-    samples_per_segment: int = 16,
+    samples_per_segment: int = 32,
 ) -> list[tuple[float, float]]:
-    """用单调三次 Hermite 插值生成不会越过相邻端点的平滑曲线。"""
+    """用保形 PCHIP 插值生成不会越过相邻端点的平滑曲线。"""
     if len(points) < 2:
         return list(points)
 
-    slopes = [
-        (points[index + 1][1] - points[index][1])
-        / (points[index + 1][0] - points[index][0])
+    widths = [
+        points[index + 1][0] - points[index][0]
         for index in range(len(points) - 1)
     ]
-    tangents = [slopes[0]]
-    for index in range(1, len(points) - 1):
-        previous = slopes[index - 1]
-        following = slopes[index]
-        tangents.append(
-            0.0 if previous * following <= 0 else (previous + following) / 2
-        )
-    tangents.append(slopes[-1])
+    if any(width <= 0 for width in widths):
+        raise ValueError("曲线点横坐标必须严格递增")
+    slopes = [
+        (points[index + 1][1] - points[index][1])
+        / widths[index]
+        for index in range(len(points) - 1)
+    ]
+    if len(points) == 2:
+        tangents = [slopes[0], slopes[0]]
+    else:
+        tangents = [0.0] * len(points)
+        for index in range(1, len(points) - 1):
+            previous = slopes[index - 1]
+            following = slopes[index]
+            if previous * following <= 0:
+                continue
+            previous_width = widths[index - 1]
+            following_width = widths[index]
+            previous_weight = 2 * following_width + previous_width
+            following_weight = following_width + 2 * previous_width
+            tangents[index] = (previous_weight + following_weight) / (
+                previous_weight / previous + following_weight / following
+            )
 
-    for index, slope in enumerate(slopes):
-        if slope == 0:
-            tangents[index] = 0.0
-            tangents[index + 1] = 0.0
-            continue
-        alpha = tangents[index] / slope
-        beta = tangents[index + 1] / slope
-        magnitude = math.hypot(alpha, beta)
-        if magnitude > 3:
-            scale = 3 / magnitude
-            tangents[index] = scale * alpha * slope
-            tangents[index + 1] = scale * beta * slope
+        def endpoint_tangent(
+            width: float,
+            adjacent_width: float,
+            slope: float,
+            adjacent_slope: float,
+        ) -> float:
+            tangent = (
+                (2 * width + adjacent_width) * slope
+                - width * adjacent_slope
+            ) / (width + adjacent_width)
+            if tangent * slope <= 0:
+                return 0.0
+            if slope * adjacent_slope < 0 and abs(tangent) > abs(3 * slope):
+                return 3 * slope
+            return tangent
+
+        tangents[0] = endpoint_tangent(
+            widths[0],
+            widths[1],
+            slopes[0],
+            slopes[1],
+        )
+        tangents[-1] = endpoint_tangent(
+            widths[-1],
+            widths[-2],
+            slopes[-1],
+            slopes[-2],
+        )
 
     curve: list[tuple[float, float]] = [points[0]]
     for index in range(len(points) - 1):
