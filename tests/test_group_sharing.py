@@ -112,6 +112,45 @@ class GroupSharingTests(unittest.TestCase):
         self.assertEqual(configured.notification_group_ids, ("102", "101"))
         self.assertEqual(configured.notification_server_ids, (14, 9))
 
+    def test_notification_routes_keep_adapter_isolation(self):
+        resolver = GroupSharingResolver.from_config(
+            {
+                "shared_group_sets": [
+                    share(
+                        "100",
+                        ["101", "102"],
+                        notify=True,
+                        notification_groups=["101", "102"],
+                        notification_servers=[9],
+                    )
+                ]
+            }
+        )
+
+        first = resolver.notification_route_for_scope(
+            "session:adapter-a:GroupMessage:100"
+        )
+        second = resolver.notification_route_for_scope(
+            "session:adapter-b:group:100"
+        )
+        legacy = resolver.notification_route_for_scope("100")
+
+        self.assertEqual(
+            first.unified_msg_origins,
+            (
+                "adapter-a:GroupMessage:101",
+                "adapter-a:GroupMessage:102",
+            ),
+        )
+        self.assertEqual(
+            second.unified_msg_origins,
+            (
+                "adapter-b:GroupMessage:101",
+                "adapter-b:GroupMessage:102",
+            ),
+        )
+        self.assertEqual(legacy.unified_msg_origins, ())
+
     def test_child_resolves_to_main_inside_same_adapter(self):
         resolver = GroupSharingResolver.from_config(
             {"shared_group_sets": [share("100", ["101"])]}

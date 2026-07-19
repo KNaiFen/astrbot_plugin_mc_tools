@@ -6,13 +6,29 @@ from zoneinfo import ZoneInfo
 
 import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
-from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
+from astrbot.api.event import (
+    AstrMessageEvent,
+    MessageChain,
+    MessageEventResult,
+    filter,
+)
 from astrbot.api.star import Context, Star, StarTools
 
 from .script.database import MAX_SERVERS_PER_SCOPE, McDatabase
 from .script.get_server_info import get_server_status
-from .script.group_sharing import GroupSharingResolver, ScopeAccess
+from .script.group_sharing import (
+    GroupSharingResolver,
+    NotificationRoute,
+    ScopeAccess,
+)
 from .script.mcdata_args import RangeParseError, parse_mcdata_arguments
+from .script.player_notifications import (
+    PlayerChange,
+    PlayerNotificationState,
+    complete_player_names,
+    detect_player_changes,
+    format_player_changes,
+)
 from .script.server_address import ServerAddressError, parse_server_address
 from .script.server_match import (
     find_server_matches,
@@ -24,6 +40,7 @@ from .script.trend_chart import calculate_query_interval, generate_trend_chart_i
 PLUGIN_DATA_NAME = "astrbot_mcgetter"
 MAX_QUERY_CONCURRENCY = 8
 QUERY_TIMEOUT_SECONDS = 10
+NOTIFICATION_SEND_TIMEOUT_SECONDS = 10
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 MAX_SERVER_NAME_LENGTH = 64
 MAX_STATUS_SERVERS = 50
@@ -92,6 +109,12 @@ class MyPlugin(Star):
         self._last_compaction_hour: int | None = None
         self._resolved_scope_ids: set[str] = set()
         self._paused_child_scope_ids: set[str] = set()
+        self._player_notification_states: dict[
+            tuple[str, int],
+            PlayerNotificationState,
+        ] = {}
+        self._warned_missing_notification_servers: set[tuple[str, int]] = set()
+        self._warned_notification_scopes: set[str] = set()
         self._lifecycle_lock = asyncio.Lock()
 
     async def initialize(self) -> None:
@@ -114,6 +137,9 @@ class MyPlugin(Star):
                 self._last_compaction_hour = None
                 self._resolved_scope_ids.clear()
                 self._paused_child_scope_ids.clear()
+                self._player_notification_states.clear()
+                self._warned_missing_notification_servers.clear()
+                self._warned_notification_scopes.clear()
                 self._database = database
                 self._trend_task = asyncio.create_task(
                     self._sampling_loop(),
@@ -144,6 +170,9 @@ class MyPlugin(Star):
                 await database.close()
             self._resolved_scope_ids.clear()
             self._paused_child_scope_ids.clear()
+            self._player_notification_states.clear()
+            self._warned_missing_notification_servers.clear()
+            self._warned_notification_scopes.clear()
             logger.info("MCGetter 后台任务和 SQLite 连接已关闭")
 
     @property
@@ -330,6 +359,117 @@ class MyPlugin(Star):
             )
         return status if online_count is not None else None
 
+    async def _query_hosts(
+        self,
+        hosts: list[str] | set[str] | tuple[str, ...],
+        *,
+        include_players: bool,
+    ) -> dict[str, Dict[str, Any] | None]:
+        ordered_hosts = list(hosts)
+        results: dict[str, Dict[str, Any] | None] = {}
+        worker_count = min(MAX_QUERY_CONCURRENCY, len(ordered_hosts))
+        if not worker_count:
+            return results
+
+        queue: asyncio.Queue[str | None] = asyncio.Queue(
+            maxsize=MAX_QUERY_CONCURRENCY * 2
+        )
+
+        async def produce() -> None:
+            for host in ordered_hosts:
+                await queue.put(host)
+            for _index in range(worker_count):
+                await queue.put(None)
+
+        async def worker() -> None:
+            while True:
+                host = await queue.get()
+                try:
+                    if host is None:
+                        return
+                    if include_players:
+                        status = await self._query_server_status(
+                            host,
+                            include_players=True,
+                        )
+                    else:
+                        status = await self._query_server_status(host)
+                    results[host] = status
+                finally:
+                    queue.task_done()
+
+        await asyncio.gather(
+            produce(),
+            *(worker() for _index in range(worker_count)),
+        )
+        return results
+
+    def _notification_runtime_state(
+        self,
+    ) -> tuple[
+        dict[tuple[str, int], PlayerNotificationState],
+        set[tuple[str, int]],
+        set[str],
+    ]:
+        if not hasattr(self, "_player_notification_states"):
+            self._player_notification_states = {}
+        if not hasattr(self, "_warned_missing_notification_servers"):
+            self._warned_missing_notification_servers = set()
+        if not hasattr(self, "_warned_notification_scopes"):
+            self._warned_notification_scopes = set()
+        return (
+            self._player_notification_states,
+            self._warned_missing_notification_servers,
+            self._warned_notification_scopes,
+        )
+
+    async def _send_player_change_notifications(
+        self,
+        changes_by_origin: dict[str, list[PlayerChange]],
+    ) -> None:
+        if not changes_by_origin:
+            return
+        if self.context is None:
+            logger.warning("玩家进出通报缺少 AstrBot Context，本轮消息已跳过")
+            return
+        send_semaphore = asyncio.Semaphore(MAX_QUERY_CONCURRENCY)
+
+        async def send(origin: str, changes: list[PlayerChange]) -> None:
+            message = format_player_changes(changes)
+            if not message:
+                return
+
+            async def run_send() -> None:
+                async with send_semaphore:
+                    await self.context.send_message(
+                        origin,
+                        MessageChain([Comp.Plain(message)]),
+                    )
+
+            try:
+                await asyncio.wait_for(
+                    run_send(),
+                    timeout=NOTIFICATION_SEND_TIMEOUT_SECONDS,
+                )
+            except asyncio.CancelledError:
+                raise
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "玩家进出通报发送超时（%s 秒）: %s",
+                    NOTIFICATION_SEND_TIMEOUT_SECONDS,
+                    origin,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "玩家进出通报发送失败: origin=%s, error=%s",
+                    origin,
+                    exc,
+                )
+
+        await asyncio.gather(
+            *(send(origin, changes) for origin, changes in changes_by_origin.items())
+        )
+
     async def _sample_all_servers(self) -> bool:
         lock = self._sampling_lock
         if lock is None:
@@ -363,38 +503,139 @@ class MyPlugin(Star):
                 if host:
                     host_map.setdefault(host, []).append(target)
 
-            host_results_by_name: dict[str, int | None] = {}
-            worker_count = min(MAX_QUERY_CONCURRENCY, len(host_map))
-            if worker_count:
-                queue: asyncio.Queue[str | None] = asyncio.Queue(
-                    maxsize=MAX_QUERY_CONCURRENCY * 2
-                )
+            light_status_by_host = await self._query_hosts(
+                list(host_map),
+                include_players=False,
+            )
+            final_count_by_host = {
+                host: self._online_count(light_status_by_host.get(host))
+                for host in host_map
+            }
 
-                async def produce() -> None:
-                    for host in host_map:
-                        await queue.put(host)
-                    for _index in range(worker_count):
-                        await queue.put(None)
+            states, warned_missing, warned_scopes = (
+                self._notification_runtime_state()
+            )
+            next_states = dict(states)
+            routes_by_scope: dict[str, NotificationRoute] = {}
+            actual_server_ids_by_scope: dict[str, set[int]] = {}
+            targets_by_scope: dict[str, list[dict[str, Any]]] = {}
+            for targets_for_host in host_map.values():
+                for target in targets_for_host:
+                    scope_id = str(target["scope_id"])
+                    route = self._group_sharing.notification_route_for_scope(
+                        scope_id
+                    )
+                    if route is None:
+                        continue
+                    routes_by_scope[scope_id] = route
+                    actual_server_ids_by_scope.setdefault(scope_id, set()).add(
+                        int(target["id"])
+                    )
+                    targets_by_scope.setdefault(scope_id, []).append(target)
 
-                async def worker() -> None:
-                    while True:
-                        host = await queue.get()
-                        try:
-                            if host is None:
-                                return
-                            status = await self._query_server_status(host)
-                            host_results_by_name[host] = self._online_count(status)
-                        finally:
-                            queue.task_done()
+            notification_targets: list[
+                tuple[dict[str, Any], NotificationRoute]
+            ] = []
+            active_notification_keys: set[tuple[str, int]] = set()
+            for scope_id, route in routes_by_scope.items():
+                configured_server_ids = set(route.share.notification_server_ids)
+                missing_server_ids = configured_server_ids - actual_server_ids_by_scope[
+                    scope_id
+                ]
+                for server_id in sorted(missing_server_ids):
+                    warning_key = (scope_id, server_id)
+                    if warning_key not in warned_missing:
+                        logger.warning(
+                            "玩家进出通报跳过不存在的服务器 ID: scope=%s, server_id=%s",
+                            scope_id,
+                            server_id,
+                        )
+                        warned_missing.add(warning_key)
 
-                await asyncio.gather(
-                    produce(),
-                    *(worker() for _index in range(worker_count)),
+                selected_targets = [
+                    target
+                    for target in targets_by_scope[scope_id]
+                    if int(target["id"]) in configured_server_ids
+                ]
+                if selected_targets and route.platform_id is None:
+                    if scope_id not in warned_scopes:
+                        logger.warning(
+                            "玩家进出通报无法从旧 scope 构造平台消息目标，"
+                            "等待群会话迁移: scope=%s",
+                            scope_id,
+                        )
+                        warned_scopes.add(scope_id)
+                    continue
+                for target in selected_targets:
+                    key = (scope_id, int(target["id"]))
+                    notification_targets.append((target, route))
+                    active_notification_keys.add(key)
+
+            for stale_key in set(states) - active_notification_keys:
+                next_states.pop(stale_key, None)
+
+            detail_hosts: set[str] = set()
+            for target, _route in notification_targets:
+                scope_id = str(target["scope_id"])
+                server_id = int(target["id"])
+                host = str(target.get("host") or "").strip()
+                online_count = final_count_by_host.get(host)
+                key = (scope_id, server_id)
+                previous = states.get(key)
+                if online_count is None:
+                    next_states.pop(key, None)
+                elif (
+                    previous is None
+                    or previous.host != host
+                    or previous.online_count != online_count
+                ):
+                    detail_hosts.add(host)
+
+            detail_status_by_host = await self._query_hosts(
+                detail_hosts,
+                include_players=True,
+            )
+            for host, status in detail_status_by_host.items():
+                detail_count = self._online_count(status)
+                if detail_count is not None:
+                    final_count_by_host[host] = detail_count
+
+            changes_by_origin: dict[str, list[PlayerChange]] = {}
+            for target, route in notification_targets:
+                scope_id = str(target["scope_id"])
+                server_id = int(target["id"])
+                host = str(target.get("host") or "").strip()
+                online_count = final_count_by_host.get(host)
+                key = (scope_id, server_id)
+                if online_count is None:
+                    next_states.pop(key, None)
+                    continue
+
+                previous = states.get(key)
+                if host not in detail_hosts:
+                    continue
+                detail_status = detail_status_by_host.get(host)
+                players = complete_player_names(detail_status, online_count)
+                if previous is not None:
+                    changes = detect_player_changes(
+                        previous,
+                        host=host,
+                        online_count=online_count,
+                        players=players,
+                        server_id=server_id,
+                        server_name=str(target.get("name") or f"ID:{server_id}"),
+                    )
+                    for origin in route.unified_msg_origins:
+                        changes_by_origin.setdefault(origin, []).extend(changes)
+                next_states[key] = PlayerNotificationState(
+                    host=host,
+                    online_count=online_count,
+                    players=players,
                 )
 
             poll_results: list[tuple[str, int, int | None]] = []
             for host in host_map:
-                online_count = host_results_by_name[host]
+                online_count = final_count_by_host[host]
                 for target in host_map[host]:
                     poll_results.append(
                         (
@@ -409,6 +650,9 @@ class MyPlugin(Star):
                     poll_results,
                     timestamp=sampled_at,
                 )
+            states.clear()
+            states.update(next_states)
+            await self._send_player_change_notifications(changes_by_origin)
             logger.debug(
                 "分钟采样完成: unique_hosts=%s, targets=%s",
                 len(host_map),

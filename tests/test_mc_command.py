@@ -40,11 +40,16 @@ def _install_astrbot_stubs() -> None:
 
     components = types.ModuleType("astrbot.api.message_components")
 
+    class Plain:
+        def __init__(self, text):
+            self.text = text
+
     class Image:
         @staticmethod
         def fromBase64(value):
             return value
 
+    components.Plain = Plain
     components.Image = Image
 
     event = types.ModuleType("astrbot.api.event")
@@ -58,6 +63,12 @@ def _install_astrbot_stubs() -> None:
         PermissionType=PermissionType,
     )
     event.AstrMessageEvent = object
+
+    class MessageChain:
+        def __init__(self, chain=None):
+            self.chain = list(chain or [])
+
+    event.MessageChain = MessageChain
     event.MessageEventResult = object
 
     star = types.ModuleType("astrbot.api.star")
@@ -123,6 +134,7 @@ def _load_main_module():
         f"{PACKAGE_NAME}.script",
         f"{PACKAGE_NAME}.script.get_server_info",
         f"{PACKAGE_NAME}.script.mcdata_args",
+        f"{PACKAGE_NAME}.script.player_notifications",
         f"{PACKAGE_NAME}.script.server_match",
         f"{PACKAGE_NAME}.script.trend_chart",
         f"{PACKAGE_NAME}.script.database",
@@ -266,6 +278,29 @@ def configure_group_sharing(plugin, main_group_id="10000", child_group_ids=None)
                     "enabled": True,
                     "main_group_id": main_group_id,
                     "child_group_ids": child_group_ids or ["10001"],
+                }
+            ]
+        }
+    )
+
+
+def configure_player_notifications(
+    plugin,
+    *,
+    server_ids=(9,),
+    notification_groups=("10001",),
+):
+    plugin._group_sharing = MAIN.GroupSharingResolver.from_config(
+        {
+            "shared_group_sets": [
+                {
+                    "__template_key": "main_group",
+                    "enabled": True,
+                    "main_group_id": "10000",
+                    "child_group_ids": ["10001", "10002"],
+                    "notify_player_changes_enabled": True,
+                    "notification_group_ids": list(notification_groups),
+                    "notification_server_ids": list(server_ids),
                 }
             ]
         }
@@ -1057,7 +1092,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
 class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.plugin = MAIN.MyPlugin.__new__(MAIN.MyPlugin)
-        self.plugin.context = None
+        self.plugin.context = types.SimpleNamespace(send_message=AsyncMock())
         self.plugin._database = make_database_mock()
         self.plugin._trend_task = None
         self.plugin._sampling_lock = None
@@ -1065,7 +1100,396 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._last_compaction_hour = None
         self.plugin._resolved_scope_ids = set()
         self.plugin._paused_child_scope_ids = set()
+        self.plugin._player_notification_states = {}
+        self.plugin._warned_missing_notification_servers = set()
+        self.plugin._warned_notification_scopes = set()
         self.plugin._group_sharing = MAIN.GroupSharingResolver()
+
+    async def test_notification_startup_builds_complete_baseline_without_message(self):
+        configure_player_notifications(self.plugin)
+        scope_id = "session:adapter-a:GroupMessage:10000"
+        self.plugin.database.get_all_server_targets.return_value = [
+            {
+                "scope_id": scope_id,
+                "id": 9,
+                "name": "九号服",
+                "host": "nine.example.com",
+            }
+        ]
+        self.plugin._query_server_status = AsyncMock(
+            side_effect=[
+                {"plays_online": 2},
+                {
+                    "plays_online": 2,
+                    "players_list": ["Alice", "Bob"],
+                    "players_complete": True,
+                },
+            ]
+        )
+
+        with patch.object(MAIN.time, "time", return_value=600):
+            await self.plugin._sample_all_servers()
+
+        self.assertEqual(
+            self.plugin._query_server_status.await_args_list,
+            [call("nine.example.com"), call("nine.example.com", include_players=True)],
+        )
+        self.assertEqual(
+            self.plugin._player_notification_states[(scope_id, 9)],
+            MAIN.PlayerNotificationState(
+                host="nine.example.com",
+                online_count=2,
+                players=frozenset({"Alice", "Bob"}),
+            ),
+        )
+        self.plugin.context.send_message.assert_not_awaited()
+        self.plugin.database.record_poll_results.assert_awaited_once_with(
+            [(scope_id, 9, 2)],
+            timestamp=600,
+        )
+
+    async def test_unchanged_population_skips_player_detail(self):
+        configure_player_notifications(self.plugin)
+        scope_id = "session:adapter-a:GroupMessage:10000"
+        state = MAIN.PlayerNotificationState(
+            host="nine.example.com",
+            online_count=2,
+            players=frozenset({"Alice", "Bob"}),
+        )
+        self.plugin._player_notification_states[(scope_id, 9)] = state
+        self.plugin.database.get_all_server_targets.return_value = [
+            {
+                "scope_id": scope_id,
+                "id": 9,
+                "name": "九号服",
+                "host": "nine.example.com",
+            }
+        ]
+        self.plugin._query_server_status = AsyncMock(
+            return_value={"plays_online": 2}
+        )
+
+        await self.plugin._sample_all_servers()
+
+        self.plugin._query_server_status.assert_awaited_once_with("nine.example.com")
+        self.assertEqual(self.plugin._player_notification_states[(scope_id, 9)], state)
+        self.plugin.context.send_message.assert_not_awaited()
+
+    async def test_named_changes_from_multiple_servers_are_batched_per_group(self):
+        configure_player_notifications(
+            self.plugin,
+            server_ids=(14, 9),
+            notification_groups=("10001", "10002"),
+        )
+        scope_id = "session:adapter-a:GroupMessage:10000"
+        self.plugin.database.get_all_server_targets.return_value = [
+            {
+                "scope_id": scope_id,
+                "id": 14,
+                "name": "十四号服",
+                "host": "fourteen.example.com",
+            },
+            {
+                "scope_id": scope_id,
+                "id": 9,
+                "name": "九号服",
+                "host": "nine.example.com",
+            },
+        ]
+        self.plugin._player_notification_states.update(
+            {
+                (scope_id, 14): MAIN.PlayerNotificationState(
+                    "fourteen.example.com",
+                    2,
+                    frozenset({"Carol", "Dave"}),
+                ),
+                (scope_id, 9): MAIN.PlayerNotificationState(
+                    "nine.example.com",
+                    1,
+                    frozenset({"Alice"}),
+                ),
+            }
+        )
+
+        async def query(host, *, include_players=False):
+            if not include_players:
+                return {
+                    "plays_online": 1 if host.startswith("fourteen") else 2
+                }
+            if host.startswith("fourteen"):
+                return {
+                    "plays_online": 1,
+                    "players_list": ["Dave"],
+                    "players_complete": True,
+                }
+            return {
+                "plays_online": 2,
+                "players_list": ["Alice", "Bob"],
+                "players_complete": True,
+            }
+
+        self.plugin._query_server_status = AsyncMock(side_effect=query)
+
+        await self.plugin._sample_all_servers()
+
+        self.assertEqual(self.plugin._query_server_status.await_count, 4)
+        messages = {
+            sent.args[0]: sent.args[1].chain[0].text
+            for sent in self.plugin.context.send_message.await_args_list
+        }
+        expected = (
+            "「Bob」进入了「九号服」\n"
+            "「Carol」退出了「十四号服」"
+        )
+        self.assertEqual(
+            messages,
+            {
+                "adapter-a:GroupMessage:10001": expected,
+                "adapter-a:GroupMessage:10002": expected,
+            },
+        )
+
+    async def test_detail_failure_uses_anonymous_change_and_keeps_trend(self):
+        configure_player_notifications(self.plugin)
+        scope_id = "session:adapter-a:GroupMessage:10000"
+        self.plugin.database.get_all_server_targets.return_value = [
+            {
+                "scope_id": scope_id,
+                "id": 9,
+                "name": "九号服",
+                "host": "nine.example.com",
+            }
+        ]
+        self.plugin._player_notification_states[(scope_id, 9)] = (
+            MAIN.PlayerNotificationState(
+                "nine.example.com",
+                1,
+                frozenset({"Alice"}),
+            )
+        )
+        self.plugin._query_server_status = AsyncMock(
+            side_effect=[{"plays_online": 3}, None]
+        )
+
+        with patch.object(MAIN.time, "time", return_value=600):
+            await self.plugin._sample_all_servers()
+
+        self.plugin.database.record_poll_results.assert_awaited_once_with(
+            [(scope_id, 9, 3)],
+            timestamp=600,
+        )
+        sent_chain = self.plugin.context.send_message.await_args.args[1]
+        self.assertEqual(
+            sent_chain.chain[0].text,
+            "一名匿名玩家进入了「九号服」\n"
+            "一名匿名玩家进入了「九号服」",
+        )
+        self.assertIsNone(
+            self.plugin._player_notification_states[(scope_id, 9)].players
+        )
+
+    async def test_failed_light_query_resets_baseline_and_recovery_is_silent(self):
+        configure_player_notifications(self.plugin)
+        scope_id = "session:adapter-a:GroupMessage:10000"
+        target = {
+            "scope_id": scope_id,
+            "id": 9,
+            "name": "九号服",
+            "host": "nine.example.com",
+        }
+        self.plugin.database.get_all_server_targets.return_value = [target]
+        self.plugin._player_notification_states[(scope_id, 9)] = (
+            MAIN.PlayerNotificationState(
+                "nine.example.com",
+                2,
+                frozenset({"Alice", "Bob"}),
+            )
+        )
+        self.plugin._query_server_status = AsyncMock(return_value=None)
+
+        await self.plugin._sample_all_servers()
+
+        self.assertNotIn((scope_id, 9), self.plugin._player_notification_states)
+        self.plugin._query_server_status = AsyncMock(
+            side_effect=[
+                {"plays_online": 1},
+                {
+                    "plays_online": 1,
+                    "players_list": ["Alice"],
+                    "players_complete": True,
+                },
+            ]
+        )
+        self.plugin.context.send_message.reset_mock()
+
+        await self.plugin._sample_all_servers()
+
+        self.plugin.context.send_message.assert_not_awaited()
+        self.assertEqual(
+            self.plugin._player_notification_states[(scope_id, 9)].players,
+            frozenset({"Alice"}),
+        )
+
+    async def test_detail_query_is_deduplicated_for_same_host(self):
+        configure_player_notifications(self.plugin, server_ids=(9, 10))
+        scope_id = "session:adapter-a:GroupMessage:10000"
+        self.plugin.database.get_all_server_targets.return_value = [
+            {
+                "scope_id": scope_id,
+                "id": server_id,
+                "name": f"{server_id}号服",
+                "host": "same.example.com",
+            }
+            for server_id in (9, 10)
+        ]
+        for server_id in (9, 10):
+            self.plugin._player_notification_states[(scope_id, server_id)] = (
+                MAIN.PlayerNotificationState(
+                    "same.example.com",
+                    1,
+                    frozenset({"Alice"}),
+                )
+            )
+        self.plugin._query_server_status = AsyncMock(
+            side_effect=[
+                {"plays_online": 2},
+                {
+                    "plays_online": 2,
+                    "players_list": ["Alice", "Bob"],
+                    "players_complete": True,
+                },
+            ]
+        )
+
+        await self.plugin._sample_all_servers()
+
+        self.assertEqual(
+            self.plugin._query_server_status.await_args_list,
+            [call("same.example.com"), call("same.example.com", include_players=True)],
+        )
+
+    async def test_notification_send_failure_does_not_undo_recorded_sample(self):
+        configure_player_notifications(self.plugin)
+        scope_id = "session:adapter-a:GroupMessage:10000"
+        self.plugin.database.get_all_server_targets.return_value = [
+            {
+                "scope_id": scope_id,
+                "id": 9,
+                "name": "九号服",
+                "host": "nine.example.com",
+            }
+        ]
+        self.plugin._player_notification_states[(scope_id, 9)] = (
+            MAIN.PlayerNotificationState(
+                "nine.example.com",
+                1,
+                frozenset({"Alice"}),
+            )
+        )
+        self.plugin._query_server_status = AsyncMock(
+            side_effect=[
+                {"plays_online": 2},
+                {
+                    "plays_online": 2,
+                    "players_list": ["Alice", "Bob"],
+                    "players_complete": True,
+                },
+            ]
+        )
+        self.plugin.context.send_message.side_effect = RuntimeError("unavailable")
+
+        completed = await self.plugin._sample_all_servers()
+
+        self.assertTrue(completed)
+        self.plugin.database.record_poll_results.assert_awaited_once()
+
+    async def test_notification_send_timeout_is_isolated(self):
+        async def never_returns(*_args):
+            await asyncio.Event().wait()
+
+        self.plugin.context.send_message.side_effect = never_returns
+        changes = {
+            "adapter-a:GroupMessage:10001": [
+                MAIN.PlayerChange(9, "九号服", True, "Alice")
+            ]
+        }
+
+        with patch.object(MAIN, "NOTIFICATION_SEND_TIMEOUT_SECONDS", 0.01):
+            await self.plugin._send_player_change_notifications(changes)
+
+        self.plugin.context.send_message.assert_awaited_once()
+
+    async def test_database_failure_does_not_advance_notification_baseline(self):
+        configure_player_notifications(self.plugin)
+        scope_id = "session:adapter-a:GroupMessage:10000"
+        previous = MAIN.PlayerNotificationState(
+            "nine.example.com",
+            1,
+            frozenset({"Alice"}),
+        )
+        self.plugin._player_notification_states[(scope_id, 9)] = previous
+        self.plugin.database.get_all_server_targets.return_value = [
+            {
+                "scope_id": scope_id,
+                "id": 9,
+                "name": "九号服",
+                "host": "nine.example.com",
+            }
+        ]
+        self.plugin.database.record_poll_results.side_effect = RuntimeError(
+            "database unavailable"
+        )
+        self.plugin._query_server_status = AsyncMock(
+            side_effect=[
+                {"plays_online": 2},
+                {
+                    "plays_online": 2,
+                    "players_list": ["Alice", "Bob"],
+                    "players_complete": True,
+                },
+            ]
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "database unavailable"):
+            await self.plugin._sample_all_servers()
+
+        self.assertEqual(
+            self.plugin._player_notification_states[(scope_id, 9)],
+            previous,
+        )
+        self.plugin.context.send_message.assert_not_awaited()
+
+    async def test_missing_server_id_warns_once_without_extra_query(self):
+        configure_player_notifications(self.plugin, server_ids=(9, 99))
+        scope_id = "session:adapter-a:GroupMessage:10000"
+        self.plugin.database.get_all_server_targets.return_value = [
+            {
+                "scope_id": scope_id,
+                "id": 9,
+                "name": "九号服",
+                "host": "nine.example.com",
+            }
+        ]
+        self.plugin._query_server_status = AsyncMock(
+            side_effect=[
+                {"plays_online": 0},
+                {
+                    "plays_online": 0,
+                    "players_list": [],
+                    "players_complete": True,
+                },
+                {"plays_online": 0},
+            ]
+        )
+
+        await self.plugin._sample_all_servers()
+        await self.plugin._sample_all_servers()
+
+        self.assertIn(
+            (scope_id, 99),
+            self.plugin._warned_missing_notification_servers,
+        )
+        self.assertEqual(self.plugin._query_server_status.await_count, 3)
 
     def test_minute_alignment(self):
         self.assertEqual(self.plugin._seconds_until_next_minute(120.0), 60.0)

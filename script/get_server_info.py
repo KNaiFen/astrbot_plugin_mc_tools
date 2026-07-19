@@ -53,6 +53,7 @@ async def get_server_status(
         return None
 
     players: list[str] = []
+    players_complete = False
     if include_players:
         sample = status.players.sample or []
         players = [
@@ -68,10 +69,12 @@ async def get_server_status(
             except Exception as exc:
                 logger.warning("CSU 玩家列表查询失败，保留核心状态: %s", exc)
         players = sorted(set(players), key=str.casefold)
+        players_complete = len(players) == online_count
 
     return {
         "plays_online": online_count,
         "players_list": players,
+        "players_complete": players_complete,
     }
 
 

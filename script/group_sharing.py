@@ -10,7 +10,7 @@ GROUP_MESSAGE_TYPES = {"GroupMessage", "group"}
 
 
 class GroupSharingConfigError(ValueError):
-    """主群与子群共享配置无效。"""
+    """群额外功能配置无效。"""
 
 
 @dataclass(frozen=True)
@@ -20,6 +20,21 @@ class GroupShare:
     notify_player_changes_enabled: bool = False
     notification_group_ids: tuple[str, ...] = ()
     notification_server_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class NotificationRoute:
+    share: GroupShare
+    platform_id: str | None
+
+    @property
+    def unified_msg_origins(self) -> tuple[str, ...]:
+        if self.platform_id is None:
+            return ()
+        return tuple(
+            f"{self.platform_id}:GroupMessage:{group_id}"
+            for group_id in self.share.notification_group_ids
+        )
 
 
 @dataclass(frozen=True)
@@ -219,6 +234,24 @@ class GroupSharingResolver:
         if group_id is None:
             return None
         return self._share_by_main.get(str(group_id).strip())
+
+    def notification_route_for_scope(
+        self,
+        scope_id: str,
+    ) -> NotificationRoute | None:
+        parsed_scope = _parse_group_scope(scope_id)
+        if parsed_scope is None:
+            main_group_id = str(scope_id).strip()
+            platform_id = None
+        else:
+            platform_id, _message_type, main_group_id = parsed_scope
+            if platform_id == "unknown-platform":
+                platform_id = None
+
+        share = self.share_for_main(main_group_id)
+        if share is None or not share.notify_player_changes_enabled:
+            return None
+        return NotificationRoute(share=share, platform_id=platform_id)
 
     def resolve(
         self,
