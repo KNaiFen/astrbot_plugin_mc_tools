@@ -11,6 +11,7 @@ from script.database import (
     DATABASE_FILENAME,
     DAY_SECONDS,
     LegacyMigrationError,
+    MAX_SERVERS_PER_SCOPE,
     McDatabase,
     SCHEMA_VERSION,
     SIXTY_MINUTES,
@@ -42,6 +43,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["id"], 1)
         self.assertEqual(second["id"], 2)
         self.assertIsNone(await database.add_server("100", "一号服", "dup.example.com"))
+        self.assertIsNone(await database.add_server("100", "重复地址", "two.example.com"))
 
         updated = await database.update_server(
             "100",
@@ -67,6 +69,28 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             [],
         )
         self.assertEqual(list((await database.get_all_servers("100")).keys()), ["2"])
+
+    async def test_scope_server_quota_is_enforced_inside_transaction(self):
+        database = await self.open_database()
+        for index in range(MAX_SERVERS_PER_SCOPE):
+            server = await database.add_server(
+                "quota",
+                f"服务器{index}",
+                f"server-{index}.example.com",
+            )
+            self.assertIsNotNone(server)
+
+        self.assertEqual(
+            await database.get_server_count("quota"),
+            MAX_SERVERS_PER_SCOPE,
+        )
+        self.assertIsNone(
+            await database.add_server(
+                "quota",
+                "超额服务器",
+                "overflow.example.com",
+            )
+        )
 
     async def test_concurrent_samples_keep_bucket_maximum_and_count(self):
         database = await self.open_database()
@@ -322,13 +346,17 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             [7],
         )
 
-        async def index_names(table):
+        async def indexes(table):
             cursor = await upgraded.connection.execute(f"PRAGMA index_list('{table}')")
-            return {row["name"] for row in await cursor.fetchall()}
+            return {
+                row["name"]: bool(row["unique"])
+                for row in await cursor.fetchall()
+            }
 
-        server_indexes = await index_names("servers")
-        trend_indexes = await index_names("trend_points")
+        server_indexes = await indexes("servers")
+        trend_indexes = await indexes("trend_points")
         self.assertIn("idx_servers_scope_host", server_indexes)
+        self.assertTrue(server_indexes["idx_servers_scope_host"])
         self.assertNotIn("idx_servers_host", server_indexes)
         self.assertIn("idx_trend_rollup", trend_indexes)
         self.assertNotIn("idx_trend_time", trend_indexes)
@@ -345,6 +373,35 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         )
         plan = "\n".join(row["detail"] for row in await cursor.fetchall())
         self.assertIn("idx_trend_rollup", plan)
+
+    async def test_schema_v3_rejects_ambiguous_duplicate_hosts(self):
+        database = await self.open_database()
+        await database.add_server("100", "一号服", "same.example.com")
+        async with database._transaction() as connection:
+            await connection.execute("DROP INDEX idx_servers_scope_host")
+            await connection.execute(
+                "CREATE INDEX idx_servers_scope_host ON servers(scope_id, host)"
+            )
+            await connection.execute(
+                """
+                INSERT INTO servers(
+                    scope_id, server_id, name, host, created_time,
+                    last_success_time, failed_count
+                ) VALUES('100', 2, '二号服', 'same.example.com', 1, 1, 0)
+                """
+            )
+            await connection.execute("PRAGMA user_version = 2")
+            await connection.execute(
+                "UPDATE meta SET value = '2' WHERE key = 'schema_version'"
+            )
+        await database.close()
+        self.database = None
+
+        incompatible = McDatabase(self.data_dir / DATABASE_FILENAME)
+        with self.assertRaisesRegex(RuntimeError, r"重复地址"):
+            await incompatible.initialize()
+
+        self.assertIsNone(incompatible._connection)
 
     async def test_imports_current_old_and_single_trend_formats_once(self):
         now = 2_000_000_000

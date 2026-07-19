@@ -19,7 +19,8 @@ import aiosqlite
 logger = logging.getLogger("astrbot")
 
 DATABASE_FILENAME = "mcgetter.sqlite3"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+MAX_SERVERS_PER_SCOPE = 50
 TEN_MINUTES = 10
 THIRTY_MINUTES = 30
 SIXTY_MINUTES = 60
@@ -77,9 +78,9 @@ _CORE_SCHEMA_STATEMENTS = (
     """,
 )
 
-_SCHEMA_V2_INDEX_STATEMENTS = (
+_SCHEMA_INDEX_STATEMENTS = (
     """
-    CREATE INDEX IF NOT EXISTS idx_servers_scope_host
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_servers_scope_host
     ON servers(scope_id, host)
     """,
     """
@@ -221,6 +222,7 @@ def _normalize_legacy_data(
     servers: dict[int, dict[str, Any]] = {}
     used_ids: set[int] = set()
     used_names: set[str] = set()
+    used_hosts: set[str] = set()
     generated_id = 1
 
     for key, value in source_servers.items():
@@ -255,9 +257,13 @@ def _normalize_legacy_data(
         host = value["host"]
         if not isinstance(host, str) or not host.strip():
             raise LegacyMigrationError(f"{field}.host 必须是非空字符串")
+        host = host.strip()
+        if host in used_hosts:
+            raise LegacyMigrationError(f"{field}.host 与其他服务器重复")
 
         used_ids.add(server_id)
         used_names.add(name)
+        used_hosts.add(host)
         created_time = _legacy_integer(
             value.get("created_time", now),
             field=f"{field}.created_time",
@@ -285,7 +291,7 @@ def _normalize_legacy_data(
         servers[server_id] = {
             "id": server_id,
             "name": name,
-            "host": host.strip(),
+            "host": host,
             "created_time": created_time,
             "last_success_time": last_success_time,
             "last_failed_time": last_failed_time,
@@ -482,7 +488,27 @@ class McDatabase:
                     await connection.execute(statement)
                 await connection.execute("DROP INDEX IF EXISTS idx_servers_host")
                 await connection.execute("DROP INDEX IF EXISTS idx_trend_time")
-                for statement in _SCHEMA_V2_INDEX_STATEMENTS:
+                if current_version < 3:
+                    cursor = await connection.execute(
+                        """
+                        SELECT scope_id, host, COUNT(*) AS duplicate_count
+                        FROM servers
+                        GROUP BY scope_id, host
+                        HAVING COUNT(*) > 1
+                        LIMIT 1
+                        """
+                    )
+                    duplicate = await cursor.fetchone()
+                    if duplicate is not None:
+                        raise RuntimeError(
+                            "数据库存在同 scope 重复地址，无法升级 schema v3: "
+                            f"scope={duplicate['scope_id']!r}, host={duplicate['host']!r}, "
+                            f"count={duplicate['duplicate_count']}"
+                        )
+                    await connection.execute(
+                        "DROP INDEX IF EXISTS idx_servers_scope_host"
+                    )
+                for statement in _SCHEMA_INDEX_STATEMENTS:
                     await connection.execute(statement)
                 await connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 await connection.execute(
@@ -693,6 +719,15 @@ class McDatabase:
             for row in rows
         ]
 
+    async def get_server_count(self, scope_id: str) -> int:
+        async with self._operation_lock:
+            cursor = await self.connection.execute(
+                "SELECT COUNT(*) AS count FROM servers WHERE scope_id = ?",
+                (scope_id,),
+            )
+            row = await cursor.fetchone()
+        return int(row["count"])
+
     @staticmethod
     async def _get_server_row(
         connection: aiosqlite.Connection,
@@ -747,6 +782,12 @@ class McDatabase:
         try:
             async with self._transaction() as connection:
                 await self._ensure_scope(connection, scope_id)
+                cursor = await connection.execute(
+                    "SELECT COUNT(*) AS count FROM servers WHERE scope_id = ?",
+                    (scope_id,),
+                )
+                if int((await cursor.fetchone())["count"]) >= MAX_SERVERS_PER_SCOPE:
+                    return None
                 cursor = await connection.execute(
                     "SELECT next_id FROM scopes WHERE scope_id = ?",
                     (scope_id,),

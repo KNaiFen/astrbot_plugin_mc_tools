@@ -188,6 +188,7 @@ async def collect_results(generator):
 def make_database_mock():
     return types.SimpleNamespace(
         get_all_servers=AsyncMock(return_value={}),
+        get_server_count=AsyncMock(return_value=0),
         get_all_server_targets=AsyncMock(return_value=[]),
         get_server=AsyncMock(return_value=None),
         find_server_by_host=AsyncMock(return_value=None),
@@ -329,6 +330,77 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(results, ["没有找到服务器 9"])
         self.plugin._query_and_record_server.assert_not_awaited()
+
+    async def test_all_server_output_is_capped_with_clear_summary(self):
+        servers = {
+            str(index): {
+                "id": index,
+                "name": f"服务器{index}",
+                "host": f"server-{index}.example.com",
+            }
+            for index in range(1, MAIN.MAX_STATUS_SERVERS + 2)
+        }
+        self.plugin.database.get_all_servers.return_value = servers
+        self.plugin._query_and_record_server = AsyncMock(
+            return_value={"plays_online": 1, "players_list": []}
+        )
+
+        results = await collect_results(self.plugin.mcgetter(self.event))
+
+        self.assertEqual(
+            self.plugin._query_and_record_server.await_count,
+            MAIN.MAX_STATUS_SERVERS,
+        )
+        self.assertIn("另有 1 个服务器未显示", results[0])
+
+    async def test_mcadd_normalizes_address_and_enforces_quota(self):
+        self.plugin._query_server_status = AsyncMock(
+            return_value={"plays_online": 1, "players_list": []}
+        )
+        self.plugin.database.add_server.return_value = {
+            "id": 1,
+            "name": "主服",
+            "host": "example.com:25565",
+        }
+
+        results = await collect_results(
+            self.plugin.mcadd(self.event, "主服", "Example.COM.:25565")
+        )
+
+        self.assertEqual(results, ["成功添加服务器 主服 (ID: 1)"])
+        self.plugin._query_server_status.assert_awaited_once_with(
+            "example.com:25565"
+        )
+        self.plugin.database.add_server.assert_awaited_once_with(
+            TEST_SCOPE_ID,
+            "主服",
+            "example.com:25565",
+        )
+
+        self.plugin.database.get_server_count.return_value = MAIN.MAX_SERVERS_PER_SCOPE
+        quota_results = await collect_results(
+            self.plugin.mcadd(self.event, "超额服", "quota.example.com", True)
+        )
+        self.assertEqual(
+            quota_results,
+            [f"每个会话最多保存 {MAIN.MAX_SERVERS_PER_SCOPE} 个服务器"],
+        )
+
+    async def test_mcadd_rejects_private_literal_even_with_force(self):
+        results = await collect_results(
+            self.plugin.mcadd(self.event, "内网服", "127.0.0.1:25565", True)
+        )
+
+        self.assertIn("不允许访问", results[0])
+        self.plugin.database.add_server.assert_not_awaited()
+
+    def test_player_names_are_bounded(self):
+        players = [f"Player-{index}" for index in range(100)]
+
+        result = self.plugin._format_player_names(players)
+
+        self.assertIn("另有 50 人未显示", result)
+        self.assertLessEqual(len(result), MAIN.MAX_PLAYER_TEXT_LENGTH + 20)
 
     async def test_query_helper_records_success_and_trend(self):
         status = {"plays_online": 5, "players_list": ["Alice"]}
@@ -545,6 +617,31 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results, ["时间范围不能超过 365 天。"])
         self.plugin.database.get_server.assert_not_awaited()
 
+    async def test_all_server_images_are_capped(self):
+        self.plugin.database.get_all_servers.return_value = {
+            str(index): {
+                "id": index,
+                "name": f"服务器{index}",
+                "host": f"server-{index}.example.com",
+            }
+            for index in range(1, MAIN.MAX_TREND_IMAGES + 2)
+        }
+        self.plugin.database.get_trend_points.return_value = [
+            types.SimpleNamespace(
+                timestamp=99_000,
+                count=4,
+                resolution_minutes=10,
+            )
+        ]
+        with (
+            patch.object(MAIN.time, "time", return_value=100_000),
+            patch.object(MAIN, "generate_trend_chart_image", return_value="chart"),
+        ):
+            results = await collect_results(self.plugin.mcdata(self.event))
+
+        self.assertEqual(len(results), MAIN.MAX_TREND_IMAGES + 1)
+        self.assertIn("每次最多返回", results[-1])
+
 
 class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -582,6 +679,32 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
             [("100", 1, 7), ("200", 8, 7), ("100", 2, 3)],
             timestamp=600,
         )
+
+    async def test_sampling_uses_fixed_worker_pool_for_many_hosts(self):
+        self.plugin.database.get_all_server_targets.return_value = [
+            {
+                "scope_id": "100",
+                "id": index,
+                "host": f"server-{index}.example.com",
+            }
+            for index in range(100)
+        ]
+        active = 0
+        maximum = 0
+
+        async def query(_host):
+            nonlocal active, maximum
+            active += 1
+            maximum = max(maximum, active)
+            await asyncio.sleep(0)
+            active -= 1
+            return {"plays_online": 1}
+
+        self.plugin._query_server_status = AsyncMock(side_effect=query)
+        await self.plugin._sample_all_servers()
+
+        self.assertEqual(self.plugin._query_server_status.await_count, 100)
+        self.assertEqual(maximum, MAIN.MAX_QUERY_CONCURRENCY)
 
     async def test_query_concurrency_is_limited_to_eight(self):
         active = 0

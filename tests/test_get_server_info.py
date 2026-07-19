@@ -14,7 +14,10 @@ def fake_status(*, online=3, players=("Bob", "alice", "Bob")):
 
 class ServerInfoTests(unittest.IsolatedAsyncioTestCase):
     async def query(self, host, *, include_players):
-        server = types.SimpleNamespace(async_status=AsyncMock(return_value=fake_status()))
+        server = types.SimpleNamespace(
+            address=types.SimpleNamespace(host="8.8.8.8", port=25565),
+            async_status=AsyncMock(return_value=fake_status()),
+        )
         with patch.object(
             get_server_info.JavaServer,
             "async_lookup",

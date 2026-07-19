@@ -7,6 +7,12 @@ from typing import Any
 import aiohttp
 from mcstatus import JavaServer
 
+from .server_address import (
+    ServerAddressError,
+    ensure_public_endpoint,
+    parse_server_address,
+)
+
 try:
     from astrbot.api import logger
 except ImportError:  # 允许在独立单元测试中加载网络模块
@@ -26,9 +32,14 @@ async def get_server_status(
 ) -> dict[str, Any] | None:
     """查询核心在线状态，并仅在需要时补充玩家名称。"""
     try:
-        server = await JavaServer.async_lookup(host)
+        address = parse_server_address(host)
+        server = await JavaServer.async_lookup(address.value)
+        await ensure_public_endpoint(server.address.host, server.address.port)
         status = await server.async_status()
         online_count = max(0, int(status.players.online))
+    except ServerAddressError as exc:
+        logger.warning("服务器地址被访问策略拒绝: host=%s, error=%s", host, exc)
+        return None
     except (socket.gaierror, ConnectionRefusedError, OSError) as exc:
         logger.warning("连接 Minecraft 服务器失败: host=%s, error=%s", host, exc)
         return None

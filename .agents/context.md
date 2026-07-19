@@ -9,7 +9,7 @@
 ## 当前状态
 
 - 当前插件版本：`v2.0.0`。
-- SQLite schema：`2`。
+- SQLite schema：`3`。
 - 数据目录：`data/plugin_data/astrbot_mcgetter/`。
 - 正式数据库：`mcgetter.sqlite3`。
 - AstrBot 接口资料固定到 `4.26.7`、提交 `fed29848ca0b3912ab6a8200a10cd0f2cb080f85`。
@@ -18,10 +18,11 @@
 ## 架构摘要
 
 - `main.py`：9 个命令、统一会话 scope、SQLite 生命周期、实时查询、分钟采样和小时压缩调度。
-- `script/database.py`：四表 schema v2、CRUD、趋势事务、分层压缩和旧 JSON 原子迁移。
+- `script/database.py`：四表 schema v3、scope 配额、唯一地址、CRUD、趋势事务、分层压缩和旧 JSON 原子迁移。
 - `script/mcdata_args.py`：`/mcdata` 参数兼容、单位与 365 天边界。
 - `script/trend_chart.py`：固定 21 点、分辨率感知的唯一桶匹配、真实缺口、北京时间标签和防过冲曲线。
 - `script/get_server_info.py`：轻量 `mcstatus` 与单服查询时按需获取的 CSU 玩家列表。
+- `script/server_address.py`：服务器地址规范化、端口校验和最终非公网端点阻断。
 - `script/json_operate.py`、`script/get_img.py`：不再被当前入口引用的 `v1.x` 遗留模块。
 
 ## 数据契约
@@ -45,7 +46,7 @@
 ## 后台契约
 
 - `initialize()` 打开或迁移数据库，并启动保存句柄的后台任务。
-- 启动后立即轻量采样，随后按整分钟对齐；同地址跨 scope 去重，并发上限 8，排队与查询共用 10 秒超时。
+- 启动后立即轻量采样，随后按整分钟对齐；同地址跨 scope 去重，容量 16 的队列由 8 个 worker 消费，排队与查询共用 10 秒超时。
 - 采样轮次由锁防重叠；失败不写 0。
 - `terminate()` 先取消并等待任务，再关闭数据库连接。
 

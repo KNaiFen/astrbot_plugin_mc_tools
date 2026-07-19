@@ -1,5 +1,4 @@
 import asyncio
-import re
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -10,9 +9,10 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
 from astrbot.api.star import Context, Star, StarTools, register
 
-from .script.database import McDatabase
+from .script.database import MAX_SERVERS_PER_SCOPE, McDatabase
 from .script.get_server_info import get_server_status
 from .script.mcdata_args import RangeParseError, parse_mcdata_arguments
+from .script.server_address import ServerAddressError, parse_server_address
 from .script.trend_chart import generate_trend_chart_image
 
 
@@ -20,6 +20,11 @@ PLUGIN_DATA_NAME = "astrbot_mcgetter"
 MAX_QUERY_CONCURRENCY = 8
 QUERY_TIMEOUT_SECONDS = 10
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+MAX_SERVER_NAME_LENGTH = 64
+MAX_STATUS_SERVERS = 50
+MAX_TREND_IMAGES = 8
+MAX_PLAYER_NAMES = 50
+MAX_PLAYER_TEXT_LENGTH = 1500
 
 HELP_INFO = """
 /mchelp
@@ -184,6 +189,26 @@ class MyPlugin(Star):
         except (KeyError, TypeError, ValueError):
             return None
 
+    @staticmethod
+    def _normalize_server_name(name: str) -> str:
+        normalized = " ".join(str(name).split())
+        if not normalized:
+            raise ValueError("服务器名称不能为空")
+        if len(normalized) > MAX_SERVER_NAME_LENGTH:
+            raise ValueError(f"服务器名称不能超过 {MAX_SERVER_NAME_LENGTH} 个字符")
+        return normalized
+
+    @staticmethod
+    def _format_player_names(players: list[str]) -> str:
+        displayed = players[:MAX_PLAYER_NAMES]
+        while displayed and len("、".join(displayed)) > MAX_PLAYER_TEXT_LENGTH:
+            displayed.pop()
+        omitted = len(players) - len(displayed)
+        text = "、".join(displayed)
+        if omitted:
+            text += f"（另有 {omitted} 人未显示）"
+        return text
+
     async def _query_server_status(
         self,
         host: str,
@@ -256,15 +281,38 @@ class MyPlugin(Star):
 
             sampled_at = int(time.time())
 
-            async def query(host: str) -> tuple[str, int | None]:
-                status = await self._query_server_status(host)
-                return host, self._online_count(status)
+            host_results_by_name: dict[str, int | None] = {}
+            worker_count = min(MAX_QUERY_CONCURRENCY, len(host_map))
+            if worker_count:
+                queue: asyncio.Queue[str | None] = asyncio.Queue(
+                    maxsize=MAX_QUERY_CONCURRENCY * 2
+                )
 
-            host_results = await asyncio.gather(
-                *(query(host) for host in host_map),
-            )
+                async def produce() -> None:
+                    for host in host_map:
+                        await queue.put(host)
+                    for _index in range(worker_count):
+                        await queue.put(None)
+
+                async def worker() -> None:
+                    while True:
+                        host = await queue.get()
+                        try:
+                            if host is None:
+                                return
+                            status = await self._query_server_status(host)
+                            host_results_by_name[host] = self._online_count(status)
+                        finally:
+                            queue.task_done()
+
+                await asyncio.gather(
+                    produce(),
+                    *(worker() for _index in range(worker_count)),
+                )
+
             poll_results: list[tuple[str, int, int | None]] = []
-            for host, online_count in host_results:
+            for host in host_map:
+                online_count = host_results_by_name[host]
                 for target in host_map[host]:
                     poll_results.append(
                         (
@@ -330,6 +378,8 @@ class MyPlugin(Star):
                 server_items = [(str(selected["id"]), selected)]
             else:
                 server_items = list(servers.items())
+            omitted_servers = max(0, len(server_items) - MAX_STATUS_SERVERS)
+            server_items = server_items[:MAX_STATUS_SERVERS]
 
             async def query_server(
                 server_id: str,
@@ -374,7 +424,9 @@ class MyPlugin(Star):
                         if str(player).strip()
                     ]
                     if players:
-                        status_lines.append(f"在线玩家：{'、'.join(players)}")
+                        status_lines.append(
+                            f"在线玩家：{self._format_player_names(players)}"
+                        )
                     elif (self._online_count(selected_status) or 0) == 0:
                         status_lines.append("在线玩家：无")
                     else:
@@ -382,6 +434,10 @@ class MyPlugin(Star):
                 yield event.plain_result("\n".join(status_lines))
                 return
 
+            if omitted_servers:
+                status_lines.append(
+                    f"另有 {omitted_servers} 个服务器未显示，请使用 /mc <ID> 单独查询"
+                )
             deleted_servers = await self.database.cleanup_stale_servers(scope_id)
             yield event.plain_result("\n".join(status_lines))
             if deleted_servers:
@@ -400,13 +456,16 @@ class MyPlugin(Star):
         force: bool = False,
     ) -> MessageEventResult:
         try:
-            if not re.fullmatch(r"[a-zA-Z0-9.:-]+", host):
-                yield event.plain_result("服务器地址格式不正确，只能包含字母、数字和符号.:-")
+            try:
+                normalized_name = self._normalize_server_name(name)
+                normalized_host = parse_server_address(host).value
+            except (ValueError, ServerAddressError) as exc:
+                yield event.plain_result(str(exc))
                 return
 
             checked_status = None
             if not force:
-                checked_status = await self._query_server_status(host)
+                checked_status = await self._query_server_status(normalized_host)
                 if self._online_count(checked_status) is None:
                     yield event.plain_result(
                         "预查询失败，请检查服务器是否在线或地址是否正确，或在完整的 /mcadd 命令后加上 True 强制添加"
@@ -414,16 +473,30 @@ class MyPlugin(Star):
                     return
 
             scope_id = await self._scope_id(event)
-            duplicate = await self.database.find_server_by_host(scope_id, host)
+            if await self.database.get_server_count(scope_id) >= MAX_SERVERS_PER_SCOPE:
+                yield event.plain_result(
+                    f"每个会话最多保存 {MAX_SERVERS_PER_SCOPE} 个服务器"
+                )
+                return
+            duplicate = await self.database.find_server_by_host(
+                scope_id,
+                normalized_host,
+            )
             if duplicate:
                 yield event.plain_result(
                     f"已存在相同地址的服务器 {duplicate['name']} (ID: {duplicate['id']})"
                 )
                 return
 
-            server = await self.database.add_server(scope_id, name, host)
+            server = await self.database.add_server(
+                scope_id,
+                normalized_name,
+                normalized_host,
+            )
             if server is None:
-                yield event.plain_result(f"无法添加 {name}，请检查是否已存在")
+                yield event.plain_result(
+                    f"无法添加 {normalized_name}，请检查名称、地址或数量上限"
+                )
                 return
 
             online_count = self._online_count(checked_status)
@@ -432,7 +505,9 @@ class MyPlugin(Star):
                     [(scope_id, server["id"], online_count)],
                     timestamp=int(time.time()),
                 )
-            yield event.plain_result(f"成功添加服务器 {name} (ID: {server['id']})")
+            yield event.plain_result(
+                f"成功添加服务器 {normalized_name} (ID: {server['id']})"
+            )
         except Exception as exc:
             logger.exception("执行 mcadd 命令时出错: %s", exc)
             yield event.plain_result("添加服务器时发生错误")
@@ -493,15 +568,26 @@ class MyPlugin(Star):
             if not new_name and not new_host:
                 yield event.plain_result("请提供要更新的信息（新名称或新地址）")
                 return
-            if new_host and not re.fullmatch(r"[a-zA-Z0-9.:-]+", new_host):
-                yield event.plain_result("服务器地址格式不正确，只能包含字母、数字和符号.:-")
+            try:
+                normalized_name = (
+                    self._normalize_server_name(new_name)
+                    if new_name is not None
+                    else None
+                )
+                normalized_host = (
+                    parse_server_address(new_host).value
+                    if new_host is not None
+                    else None
+                )
+            except (ValueError, ServerAddressError) as exc:
+                yield event.plain_result(str(exc))
                 return
 
             updated = await self.database.update_server(
                 await self._scope_id(event),
                 str(identifier),
-                new_name,
-                new_host,
+                normalized_name,
+                normalized_host,
             )
             if updated:
                 yield event.plain_result(
@@ -525,8 +611,12 @@ class MyPlugin(Star):
             lines = ["当前保存的服务器列表:"]
             lines.extend(
                 f"ID: {server_id}, 名称: {server['name']}, 地址: {server['host']}"
-                for server_id, server in servers.items()
+                for server_id, server in list(servers.items())[:MAX_STATUS_SERVERS]
             )
+            if len(servers) > MAX_STATUS_SERVERS:
+                lines.append(
+                    f"另有 {len(servers) - MAX_STATUS_SERVERS} 个服务器未显示"
+                )
             yield event.plain_result("\n".join(lines))
         except Exception as exc:
             logger.exception("执行 mclist 命令时出错: %s", exc)
@@ -605,7 +695,11 @@ class MyPlugin(Star):
 
             rendered_count = 0
             has_history = False
+            limit_reached = False
             for server in selected_servers:
+                if not request.identifier and rendered_count >= MAX_TREND_IMAGES:
+                    limit_reached = True
+                    break
                 points = await self.database.get_trend_points(
                     scope_id,
                     server["id"],
@@ -653,6 +747,11 @@ class MyPlugin(Star):
                 yield event.chain_result([Comp.Image.fromBase64(image_base64)])
 
             if rendered_count:
+                if limit_reached:
+                    yield event.plain_result(
+                        f"全服趋势每次最多返回 {MAX_TREND_IMAGES} 张图片，"
+                        "请使用 /mcdata <ID> <时间范围> 查询其他服务器。"
+                    )
                 return
             if has_history:
                 yield event.plain_result("趋势图生成失败，请稍后再试。")
