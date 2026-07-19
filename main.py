@@ -867,7 +867,7 @@ class MyPlugin(Star):
                     image_base64 = await asyncio.to_thread(
                         generate_trend_chart_image,
                         history,
-                        server["name"],
+                        f"[{server['id']}]{server['name']}",
                         start_time=start_time,
                         end_time=end_time,
                         range_label=request.duration.label,

@@ -735,7 +735,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results, [["chart"]])
         render.assert_called_once_with(
             [(99_000, 4, 10)],
-            "九号服",
+            "[9]九号服",
             start_time=13_600,
             end_time=100_000,
             range_label="24 小时",
@@ -801,7 +801,10 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
             100_000,
             interval_seconds=120,
         )
-        self.assertEqual(render.call_args.args[:2], ([(99_000, 5, 10)], "十四号服"))
+        self.assertEqual(
+            render.call_args.args[:2],
+            ([(99_000, 5, 10)], "[14]十四号服"),
+        )
 
     async def test_ambiguous_name_fragment_does_not_read_or_render_history(self):
         self.plugin.database.get_all_servers.return_value = {
@@ -893,7 +896,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results, [["chart"]])
         render.assert_called_once_with(
             [],
-            "九号服",
+            "[9]九号服",
             start_time=13_600,
             end_time=100_000,
             range_label="24 小时",
@@ -996,7 +999,7 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results, [["chart"]])
         render.assert_called_once_with(
             [(13_400, 6, 10)],
-            "九号服",
+            "[9]九号服",
             start_time=13_600,
             end_time=100_000,
             range_label="24 小时",
