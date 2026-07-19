@@ -17,6 +17,9 @@ class GroupSharingConfigError(ValueError):
 class GroupShare:
     main_group_id: str
     child_group_ids: tuple[str, ...]
+    notify_player_changes_enabled: bool = False
+    notification_group_ids: tuple[str, ...] = ()
+    notification_server_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,47 @@ def _normalize_group_id(value: Any, *, field: str) -> str:
     return normalized
 
 
+def _normalize_group_id_list(value: Any, *, field: str) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise GroupSharingConfigError(f"{field} 必须是列表")
+
+    normalized_values: list[str] = []
+    seen_values: set[str] = set()
+    for index, item in enumerate(value, start=1):
+        normalized = _normalize_group_id(
+            item,
+            field=f"{field}[{index}]",
+        )
+        if normalized not in seen_values:
+            normalized_values.append(normalized)
+            seen_values.add(normalized)
+    return tuple(normalized_values)
+
+
+def _normalize_server_id_list(value: Any, *, field: str) -> tuple[int, ...]:
+    if not isinstance(value, list):
+        raise GroupSharingConfigError(f"{field} 必须是列表")
+
+    normalized_values: list[int] = []
+    seen_values: set[int] = set()
+    for index, item in enumerate(value, start=1):
+        item_field = f"{field}[{index}]"
+        if isinstance(item, bool):
+            raise GroupSharingConfigError(f"{item_field} 必须是正整数服务器 ID")
+        if isinstance(item, int):
+            normalized = item
+        elif isinstance(item, str) and item.strip().isdigit():
+            normalized = int(item.strip())
+        else:
+            raise GroupSharingConfigError(f"{item_field} 必须是正整数服务器 ID")
+        if normalized <= 0:
+            raise GroupSharingConfigError(f"{item_field} 必须是正整数服务器 ID")
+        if normalized not in seen_values:
+            normalized_values.append(normalized)
+            seen_values.add(normalized)
+    return tuple(normalized_values)
+
+
 def _parse_group_scope(scope_id: str) -> tuple[str, str, str] | None:
     value = str(scope_id)
     if not value.startswith("session:"):
@@ -64,6 +108,7 @@ class GroupSharingResolver:
 
     def __init__(self, shares: tuple[GroupShare, ...] = ()):
         self.shares = shares
+        self._share_by_main = {share.main_group_id: share for share in shares}
         self._main_by_child = {
             child_group_id: share.main_group_id
             for share in shares
@@ -97,24 +142,41 @@ class GroupSharingResolver:
                 raw_entry.get("main_group_id"),
                 field=f"{entry_path}.main_group_id",
             )
-            raw_children = raw_entry.get("child_group_ids", [])
-            if not isinstance(raw_children, list):
+            children = _normalize_group_id_list(
+                raw_entry.get("child_group_ids", []),
+                field=f"{entry_path}.child_group_ids",
+            )
+            notify_enabled = raw_entry.get(
+                "notify_player_changes_enabled",
+                False,
+            )
+            if not isinstance(notify_enabled, bool):
                 raise GroupSharingConfigError(
-                    f"{entry_path}.child_group_ids 必须是列表"
+                    f"{entry_path}.notify_player_changes_enabled 必须是布尔值"
                 )
-
-            children: list[str] = []
-            seen_children: set[str] = set()
-            for child_index, value in enumerate(raw_children, start=1):
-                child = _normalize_group_id(
-                    value,
-                    field=f"{entry_path}.child_group_ids[{child_index}]",
-                )
-                if child not in seen_children:
-                    children.append(child)
-                    seen_children.add(child)
-            if not children:
-                raise GroupSharingConfigError(f"{entry_path} 至少需要一个子群")
+            notification_groups = _normalize_group_id_list(
+                raw_entry.get("notification_group_ids", []),
+                field=f"{entry_path}.notification_group_ids",
+            )
+            notification_servers = _normalize_server_id_list(
+                raw_entry.get("notification_server_ids", []),
+                field=f"{entry_path}.notification_server_ids",
+            )
+            if notify_enabled:
+                if not notification_groups:
+                    raise GroupSharingConfigError(
+                        f"{entry_path} 开启通报后至少需要一个通报群号"
+                    )
+                if not notification_servers:
+                    raise GroupSharingConfigError(
+                        f"{entry_path} 开启通报后至少需要一个服务器 ID"
+                    )
+                unbound_groups = sorted(set(notification_groups) - set(children))
+                if unbound_groups:
+                    joined = "、".join(unbound_groups)
+                    raise GroupSharingConfigError(
+                        f"{entry_path} 的通报群 {joined} 不属于绑定子群"
+                    )
             if main_group_id in seen_main_groups:
                 raise GroupSharingConfigError(f"主群 {main_group_id} 被重复配置")
             seen_main_groups.add(main_group_id)
@@ -126,7 +188,15 @@ class GroupSharingResolver:
                         f"子群 {child} 同时属于主群 {owner} 和 {main_group_id}"
                     )
                 child_owner[child] = main_group_id
-            shares.append(GroupShare(main_group_id, tuple(children)))
+            shares.append(
+                GroupShare(
+                    main_group_id=main_group_id,
+                    child_group_ids=children,
+                    notify_player_changes_enabled=notify_enabled,
+                    notification_group_ids=notification_groups,
+                    notification_server_ids=notification_servers,
+                )
+            )
 
         conflicting_groups = sorted(seen_main_groups.intersection(child_owner))
         if conflicting_groups:
@@ -144,6 +214,11 @@ class GroupSharingResolver:
         if group_id is None:
             return None
         return self._main_by_child.get(str(group_id).strip())
+
+    def share_for_main(self, group_id: str | None) -> GroupShare | None:
+        if group_id is None:
+            return None
+        return self._share_by_main.get(str(group_id).strip())
 
     def resolve(
         self,

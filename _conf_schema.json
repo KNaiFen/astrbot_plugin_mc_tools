@@ -1,31 +1,49 @@
 {
   "shared_group_sets": {
     "type": "template_list",
-    "description": "主群与子群共享服务器配置",
-    "hint": "同一项中的子群只读使用主群的服务器和趋势数据；关系仅在同一个平台适配器实例内生效。",
+    "description": "群额外功能配置",
+    "hint": "为指定 Q 群配置子群绑定、服务器玩家进出通报等额外功能；配置仅在同一个平台适配器实例内生效。",
     "default": [],
     "templates": {
       "main_group": {
-        "name": "主群及其子群",
-        "hint": "主群负责增删改服务器，子群仅执行状态和趋势查询。",
+        "name": "Q 群额外功能",
+        "hint": "填写 Q 群号后按需启用下方功能；绑定子群和通报功能均可留空或关闭。",
         "display_item": "main_group_id",
         "hide_hint_in_list": true,
         "items": {
           "enabled": {
             "type": "bool",
-            "description": "启用共享",
+            "description": "启用此群配置",
             "default": true
           },
           "main_group_id": {
             "type": "string",
-            "description": "主群 ID",
-            "hint": "填写负责管理服务器配置的群号。",
+            "description": "Q 群号",
+            "hint": "填写负责管理服务器配置和额外功能的群号。",
             "default": ""
           },
           "child_group_ids": {
             "type": "list",
-            "description": "子群 ID",
-            "hint": "添加需要只读共享主群服务器配置和趋势数据的群号。",
+            "description": "绑定子群",
+            "hint": "可选。绑定后，子群只读共享该 Q 群的服务器配置和趋势数据；一个子群只能绑定一个 Q 群。",
+            "default": []
+          },
+          "notify_player_changes_enabled": {
+            "type": "bool",
+            "description": "通报服务器进出消息",
+            "hint": "开启后，仅在服务器在线人数变化时额外查询玩家名单并向指定子群通报。",
+            "default": false
+          },
+          "notification_group_ids": {
+            "type": "list",
+            "description": "通报群号",
+            "hint": "开启通报后必填，可填写多个；每个群号都必须已经列入绑定子群。",
+            "default": []
+          },
+          "notification_server_ids": {
+            "type": "list",
+            "description": "通报服务器 ID",
+            "hint": "开启通报后必填，可填写多个正整数服务器 ID。不存在的 ID 会被跳过并写入日志。",
             "default": []
           }
         }

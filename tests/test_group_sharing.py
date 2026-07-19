@@ -11,12 +11,23 @@ from script.group_sharing import (
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def share(main_group_id, child_group_ids, *, enabled=True):
+def share(
+    main_group_id,
+    child_group_ids=(),
+    *,
+    enabled=True,
+    notify=False,
+    notification_groups=(),
+    notification_servers=(),
+):
     return {
         "__template_key": "main_group",
         "enabled": enabled,
         "main_group_id": main_group_id,
-        "child_group_ids": child_group_ids,
+        "child_group_ids": list(child_group_ids),
+        "notify_player_changes_enabled": notify,
+        "notification_group_ids": list(notification_groups),
+        "notification_server_ids": list(notification_servers),
     }
 
 
@@ -31,6 +42,18 @@ class GroupSharingTests(unittest.TestCase):
         self.assertEqual(template["items"]["enabled"]["type"], "bool")
         self.assertEqual(template["items"]["main_group_id"]["type"], "string")
         self.assertEqual(template["items"]["child_group_ids"]["type"], "list")
+        self.assertEqual(
+            template["items"]["notify_player_changes_enabled"]["type"],
+            "bool",
+        )
+        self.assertEqual(
+            template["items"]["notification_group_ids"]["type"],
+            "list",
+        )
+        self.assertEqual(
+            template["items"]["notification_server_ids"]["type"],
+            "list",
+        )
 
     def test_default_disabled_and_multiple_sets(self):
         self.assertFalse(GroupSharingResolver.from_config(None).enabled)
@@ -49,6 +72,45 @@ class GroupSharingTests(unittest.TestCase):
         self.assertEqual(resolver.main_group_for("201"), "200")
         self.assertIsNone(resolver.main_group_for("301"))
         self.assertEqual(resolver.shares[0].child_group_ids, ("101", "102"))
+
+    def test_empty_children_and_legacy_config_are_supported(self):
+        resolver = GroupSharingResolver.from_config(
+            {
+                "shared_group_sets": [
+                    {
+                        "__template_key": "main_group",
+                        "enabled": True,
+                        "main_group_id": "100",
+                        "child_group_ids": [],
+                    }
+                ]
+            }
+        )
+
+        self.assertEqual(resolver.shares[0].child_group_ids, ())
+        self.assertIsNone(resolver.main_group_for("101"))
+        self.assertFalse(resolver.enabled)
+
+    def test_notification_configuration_is_normalized(self):
+        resolver = GroupSharingResolver.from_config(
+            {
+                "shared_group_sets": [
+                    share(
+                        "100",
+                        [" 101 ", "102"],
+                        notify=True,
+                        notification_groups=["102", " 101 ", "102"],
+                        notification_servers=["14", 9, "14"],
+                    )
+                ]
+            }
+        )
+
+        configured = resolver.share_for_main("100")
+        self.assertIsNotNone(configured)
+        self.assertTrue(configured.notify_player_changes_enabled)
+        self.assertEqual(configured.notification_group_ids, ("102", "101"))
+        self.assertEqual(configured.notification_server_ids, (14, 9))
 
     def test_child_resolves_to_main_inside_same_adapter(self):
         resolver = GroupSharingResolver.from_config(
@@ -115,7 +177,6 @@ class GroupSharingTests(unittest.TestCase):
             ({"shared_group_sets": {}}, "必须是列表"),
             ({"shared_group_sets": [None]}, "必须是对象"),
             ({"shared_group_sets": [share("", ["101"])]}, "不能为空"),
-            ({"shared_group_sets": [share("100", [])]}, "至少需要一个子群"),
             (
                 {
                     "shared_group_sets": [
@@ -142,6 +203,58 @@ class GroupSharingTests(unittest.TestCase):
                     ]
                 },
                 "同时作为主群和子群",
+            ),
+            (
+                {
+                    "shared_group_sets": [
+                        share(
+                            "100",
+                            ["101"],
+                            notify=True,
+                            notification_servers=[1],
+                        )
+                    ]
+                },
+                "至少需要一个通报群号",
+            ),
+            (
+                {
+                    "shared_group_sets": [
+                        share(
+                            "100",
+                            ["101"],
+                            notify=True,
+                            notification_groups=["101"],
+                        )
+                    ]
+                },
+                "至少需要一个服务器 ID",
+            ),
+            (
+                {
+                    "shared_group_sets": [
+                        share(
+                            "100",
+                            ["101"],
+                            notify=True,
+                            notification_groups=["102"],
+                            notification_servers=[1],
+                        )
+                    ]
+                },
+                "不属于绑定子群",
+            ),
+            (
+                {
+                    "shared_group_sets": [
+                        share(
+                            "100",
+                            ["101"],
+                            notification_servers=[0],
+                        )
+                    ]
+                },
+                "必须是正整数服务器 ID",
             ),
         )
 
