@@ -52,6 +52,8 @@ class McrunArgumentTests(unittest.TestCase):
             ('/mcrun 3 "stop" now', "不能再附加"),
             ('/mcrun 3 "say hi\nstop"', "控制字符"),
             ('/mcrun 3 "say hi\x7fstop"', "控制字符"),
+            ('/mcrun 3 "say hi\u2028stop"', "控制字符"),
+            ('/mcrun 3 "say hi\u2029stop"', "控制字符"),
         )
         for message, error in invalid:
             with self.subTest(message=message):

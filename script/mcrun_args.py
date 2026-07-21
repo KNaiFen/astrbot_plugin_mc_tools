@@ -24,7 +24,10 @@ class McrunArguments:
 def parse_mcrun_message(message: str) -> McrunArguments:
     if not isinstance(message, str):
         raise McrunParseError("命令消息必须是文本")
-    if any(unicodedata.category(character) == "Cc" for character in message):
+    if any(
+        unicodedata.category(character) in {"Cc", "Zl", "Zp"}
+        for character in message
+    ):
         raise McrunParseError("命令消息不能包含换行、NUL 或其他控制字符")
     raw = message.strip()
     prefix = _COMMAND_PREFIX.match(raw)

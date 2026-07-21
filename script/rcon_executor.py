@@ -72,7 +72,10 @@ def validate_rcon_command(command: str) -> str:
         raise RconCommandError("RCON 命令必须是字符串")
     if not command:
         raise RconCommandError("RCON 命令不能为空")
-    if any(unicodedata.category(character) == "Cc" for character in command):
+    if any(
+        unicodedata.category(character) in {"Cc", "Zl", "Zp"}
+        for character in command
+    ):
         raise RconCommandError("RCON 命令不能包含换行、NUL 或其他控制字符")
     encoded_length = len(command.encode("utf-8"))
     if encoded_length > MAX_RCON_COMMAND_BYTES:
