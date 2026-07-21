@@ -1,6 +1,6 @@
 # astrbot_plugin_mc_tools
 
-适用于 AstrBot 的 Minecraft Java 服务器实时状态与在线人数趋势插件。`/mc` 使用多行文字查询当前状态，`/mcdata` 使用按图宽聚合的时间序列曲线展示历史人数和服务器故障区间。
+适用于 AstrBot 的 Minecraft Java 服务器状态、在线人数趋势、玩家进出通报与 RCON 远程控制插件。`/mc` 使用多行文字查询当前状态，`/mcdata` 使用按图宽聚合的时间序列曲线展示历史人数和服务器故障区间，AstrBot 管理员可通过 `/mcrun` 向已配置的服务器发送 Minecraft 命令。
 
 当前版本：`v2.7.2`，完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -8,6 +8,7 @@
 
 - 每个独立会话可管理多台 Minecraft Java 服务器，也可在 WebUI 的“群额外功能配置”中绑定只读子群。
 - 可按服务器 ID 监控玩家进出，仅在启动/故障恢复建立基线或在线人数变化时额外查询玩家名单，并向指定 Q 群或绑定子群合并通报。
+- 可按 Q 群和服务器 ID 单独配置 RCON，允许主群、独立群及绑定子群中的 AstrBot 管理员远程执行任意 Minecraft 命令。
 - `/mc` 一次返回全部服务器的名称、ID 和在线人数；查询单服时按需附加玩家名称。
 - `/mc`、`/mcdata` 支持唯一名称片段，例如“十四”可匹配“十四号服”。
 - 后台每分钟采样，同类查询按地址跨会话去重，并按 1/10/30/60 分钟分层保存历史最高值。
@@ -23,6 +24,7 @@
 | AstrBot | `>=4.16.0,<5.0.0` |
 | AstrBot 测试基线 | `4.26.7` |
 | Minecraft 查询 | Java Edition，`mcstatus >=14,<15` |
+| Minecraft RCON | Java Edition，`mctools >=1.4.1,<2` |
 | 数据库 | SQLite，schema `5` |
 
 完整运行依赖见 [requirements.txt](requirements.txt)，开发依赖见 [requirements-dev.txt](requirements-dev.txt)。`tzdata` 用于没有系统 IANA 时区库的 Windows 或精简镜像。
@@ -36,7 +38,7 @@
 3. 重启 AstrBot 或重新加载插件。
 4. 使用 `/mchelp` 确认插件已经加载。
 
-服务器仍通过群内命令管理；绑定子群或启用玩家进出通报时，才需要配置 AstrBot WebUI 中的“群额外功能配置”。AstrBot 根据根目录的 `_conf_schema.json` 管理配置文件，保存后会自动热重载插件，不建议手工修改 `data/config/` 中的配置实体。
+服务器仍通过群内命令管理；绑定子群、启用玩家进出通报或使用 RCON 时，需要配置 AstrBot WebUI 中对应的“群额外功能配置”或“RCON 服务器配置”。AstrBot 根据根目录的 `_conf_schema.json` 管理配置文件，保存后会自动热重载插件，不建议手工修改 `data/config/` 中的配置实体。
 
 运行数据位于：
 
@@ -145,6 +147,73 @@ data/plugin_data/astrbot_mcgetter/
 - 为减少服务器压力，人数不变时不会查询名单，因此无法检测“有人退出、另一人同时进入但总人数不变”的等量替换。
 - 旧纯群号 scope 没有平台 ID，暂时无法主动发消息；Q 群或绑定子群产生一次消息并完成标准 scope 迁移后会自动恢复通报。
 
+## RCON 远程控制
+
+RCON 会绕过玩家权限系统直接以服务端控制台身份执行命令。插件不设置命令黑名单，也不会为 `stop`、`op`、`whitelist` 等高影响命令增加二次确认；请只授予可信账号 AstrBot 管理员权限，并先做好世界与权限配置备份。
+
+### 启用服务端 RCON
+
+在 Minecraft Java 服务端的 `server.properties` 中设置以下项目，然后重启服务端：
+
+```properties
+enable-rcon=true
+rcon.port=25575
+rcon.password=请替换为高强度随机密码
+broadcast-rcon-to-ops=false
+```
+
+- `rcon.port` 必须与 WebUI 条目中的端口一致，默认是 `25575`。
+- 不要把 RCON 端口直接暴露到互联网。优先让 AstrBot 与 Minecraft 位于同一主机、受信任局域网或 VPN；再通过主机防火墙限制来源地址。
+- Source RCON 是明文 TCP 协议，不提供 TLS。命令、响应和认证信息都不应穿过不受信任网络。
+- `broadcast-rcon-to-ops` 是否开启不影响插件连接；关闭可避免每条远程命令在游戏内重复广播。
+
+### 配置 AstrBot
+
+先在拥有服务器配置的 Q 群执行 `/mclist` 确认服务器 ID，再在 WebUI 顶层“RCON 服务器配置”中为每台需要远控的服务器添加一项：
+
+```json
+{
+  "rcon_server_configs": [
+    {
+      "__template_key": "rcon_server",
+      "enabled": true,
+      "group_id": "10000",
+      "server_id": 3,
+      "rcon_host": "127.0.0.1",
+      "rcon_port": 25575,
+      "rcon_password": "env:MC_RCON_10000_3"
+    }
+  ]
+}
+```
+
+- `group_id` 填服务器配置的拥有群：独立群填本群，绑定子群必须填其主群。不能为同一个 Q 群和服务器 ID 配置两项。
+- `server_id` 只接受正整数。服务器是否存在会在执行命令时按当前平台和有效数据 scope 再检查，因此删除或重建服务器后应同步核对 ID。
+- `rcon_host` 可填写域名、IPv4 或 IPv6，允许环回、局域网和公网地址；留空时复用状态地址中的主机部分。端口必须单独填在 `rcon_port`，不能写 URL 或路径。
+- `rcon_password` 可直接填写，也可使用 `env:环境变量名`。直接填写会以明文保存在 AstrBot 插件配置 JSON 中；推荐在 AstrBot 进程启动环境设置变量，例如 `MC_RCON_10000_3`，并在 WebUI 填 `env:MC_RCON_10000_3`。
+- 禁用条目允许字段留空；启用条目的字段错误、非法端口、重复 `(group_id, server_id)` 或把绑定子群填作拥有群会阻止插件加载，并在日志中指出条目。
+- 环境变量未设置不会阻止插件加载，但对应服务器的 `/mcrun` 会明确提示配置不可用。修改服务管理器或容器环境后，需要重启 AstrBot 进程才能读取新值。
+
+### 执行命令
+
+`/mcrun` 仅接受数字服务器 ID，Minecraft 命令必须完整包在 ASCII 双引号中：
+
+```text
+/mcrun 3 "list"
+/mcrun 3 "say 服务器将在 10 分钟后维护"
+/mcrun 3 "tellraw @a {\"text\":\"维护中\",\"color\":\"red\"}"
+/mcrun 3 "stop"
+```
+
+命令开头可带一个 `/`，发送前会移除。引号内用 `\"` 表示双引号、`\\` 表示反斜杠；结束引号外不能附加内容。插件拒绝空命令、换行、NUL、其他控制字符和超过 1446 个 UTF-8 字节的命令。
+
+- 只有 AstrBot 管理员可以执行；QQ 群管理员不会自动获得该权限。私聊始终拒绝。
+- 主群、独立群和绑定子群都可执行。子群固定使用同平台实例内主群的服务器和 RCON 配置，不能跨主群或跨平台访问。
+- 每条命令建立一次连接，同一 RCON 目标串行执行，全局最多并发 4 条，整个排队、连接、认证、执行和收取响应过程共用 10 秒超时。
+- 插件绝不自动重试。若命令发出后连接中断或超时，回复会说明“结果不确定，命令可能已执行”；不要在未确认服务端状态前手动重发 `give`、`stop` 等非幂等命令。
+- 空响应会显示“命令已发送，服务器未返回文本”；其他响应会去除 Minecraft 颜色码和控制字符，最多显示 3000 个字符。
+- `/mcrun` 不写趋势、故障区间或玩家通知基线。命令造成的在线状态变化由下一轮分钟采样自然记录。
+
 ## 名称匹配
 
 只有 `/mc` 和 `/mcdata` 支持名称片段。匹配顺序固定为：
@@ -181,6 +250,7 @@ data/plugin_data/astrbot_mcgetter/
 | `/mcdata` | `[名称片段或 ID] [时间范围]` | 所有人 | 生成全部或唯一匹配单服的趋势图 |
 | `/mcadd` | `名称 地址 [force]` | 管理员 | 添加服务器；`True` 仅跳过连通性预检 |
 | `/mcget` | `完整名称或 ID` | 管理员 | 查看服务器地址 |
+| `/mcrun` | `服务器ID "命令"` | 管理员 | 通过对应群和服务器 ID 的 RCON 条目执行严格引号包围的命令 |
 | `/mcdel` | `完整名称或 ID` | 管理员 | 删除服务器、趋势点和失败区间，并返回被删服务器的名称与 ID |
 | `/mcup` | `完整名称或 ID [新名称] [新地址]` | 管理员 | 更新服务器名称或地址 |
 | `/mclist` | 无 | 所有人 | 按 ID 列出服务器名称和地址 |
@@ -188,7 +258,7 @@ data/plugin_data/astrbot_mcgetter/
 
 服务器名称会折叠多余空白，不能为空，最长 64 个字符；同一有效数据 scope 内名称必须唯一。
 
-共享子群保留表中的原命令权限，但服务器管理权固定在主群。即使调用者是 AstrBot 管理员，子群中的增删改和清理命令也会在地址解析、联网或数据库写入前被拒绝。
+共享子群保留表中的原命令权限，但服务器管理权固定在主群。即使调用者是 AstrBot 管理员，子群中的增删改和清理命令也会在地址解析、联网或数据库写入前被拒绝；`/mcrun` 是远程执行而非配置管理，允许在子群使用并固定路由到主群。
 
 ## 实时状态查询
 
@@ -339,12 +409,19 @@ Minecraft 协议允许服务器隐藏玩家样本，辅助玩家接口也可能�
 
 这是协议端消息发送或图片上传超时。插件已逐张发送并压缩图片，但问题仍可能来自 NapCat 版本、QQ 网络、账号状态或协议服务；建议升级或重启 NapCat，并检查账号连接。
 
+### `/mcrun` 无法连接或认证失败
+
+先在 Minecraft 主机确认 `enable-rcon=true`，修改 `server.properties` 后已经重启，并核对 `rcon.port`、防火墙和监听地址。若 AstrBot 在容器内，`127.0.0.1` 指向容器本身，不一定是 Minecraft 主机；应改用同一容器网络中的服务名或实际局域网地址。
+
+认证失败时核对服务端与 WebUI 密码是否一致；使用 `env:` 时确认变量存在于 AstrBot 进程环境，而不只是当前终端。插件不会在日志中记录密码、完整命令参数或完整响应。连接在命令发送后中断时，先查看 Minecraft 控制台或用只读命令确认实际结果，不要直接重试高影响命令。
+
 ## 开发与验证
 
 本地资料：
 
 - [项目结构与运行机制](docs/project-overview.md)
 - [AstrBot 插件开发接口快照](docs/astrbot-plugin-development.md)
+- [Minecraft RCON 实现与协议依据](docs/minecraft-rcon-development.md)
 - [Grafana 时间序列策略参考](docs/grafana-trend-strategy.md)
 - [项目协作规则](AGENTS.md)
 
@@ -363,6 +440,7 @@ CI 在 Python 3.10 和 3.12 上执行依赖检查、全量测试、Ruff、编译
 - 仓库没有内置 AstrBot 实例；插件加载、平台权限、消息发送和热重载仍需在真实 AstrBot/NapCat 环境冒烟。
 - 群额外功能按平台适配器实例隔离，不支持让不同机器人账号直接共用同一个 Q 群 scope 或跨平台发送通报。
 - 玩家通报依赖在线人数变化触发详情查询，不能发现总人数不变的玩家等量替换，也不会补发插件停机期间的变化。
+- RCON 不加密且 `/mcrun` 允许任意服务端命令；安全边界依赖 AstrBot 管理员配置、网络隔离、强密码和服务端备份。
 - schema `5` 只能从升级后开始记录失败区间，不能重建旧版本已经丢失的分钟数据或短时故障。
 - 旧空私聊 scope 的数据归属无法自动判断，需要维护者结合部署记录处理。
 - 内置字体是 Noto Sans CJK SC 常用中文子集，生僻字可能缺少字形。
@@ -376,3 +454,6 @@ CI 在 Python 3.10 和 3.12 上执行依赖检查、全量测试、Ruff、编译
 ## 相关资料
 
 - [AstrBot 文档](https://astrbot.app)
+- [Minecraft Wiki：RCON](https://minecraft.wiki/w/RCON)
+- [Minecraft Wiki：server.properties](https://minecraft.wiki/w/Server.properties)
+- [Valve Developer Community：Source RCON Protocol](https://developer.valvesoftware.com/wiki/Source_RCON_Protocol)

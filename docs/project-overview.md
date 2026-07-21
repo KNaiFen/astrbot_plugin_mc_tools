@@ -15,12 +15,15 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `_conf_schema.json` | AstrBot WebUI 群额外功能、子群绑定和玩家通报配置定义 |
-| `main.py` | 9 个命令、插件生命周期、实时查询、去重采样、玩家通报和小时压缩调度 |
+| `_conf_schema.json` | AstrBot WebUI 群额外功能、子群绑定、玩家通报和按群 RCON 配置定义 |
+| `main.py` | 10 个命令、插件生命周期、实时查询、去重采样、玩家通报、RCON 路由和小时压缩调度 |
 | `script/database.py` | SQLite schema、CRUD、状态、趋势与失败区间事务、分层压缩、旧 JSON 原子迁移 |
 | `script/group_sharing.py` | 群配置校验、同平台 scope 与主动消息目标路由、子群旧 scope 识别 |
 | `script/player_notifications.py` | 玩家名单基线、实名/匿名进出差异和有界通知文本 |
 | `script/mcdata_args.py` | `/mcdata` 时间范围、单位、上限和单参数 ID 歧义解析 |
+| `script/mcrun_args.py` | `/mcrun` 原始消息、严格双引号、转义和命令载荷解析 |
+| `script/rcon_config.py` | 按拥有群与服务器 ID 解析 RCON 主机、端口和密码来源 |
+| `script/rcon_executor.py` | 与 AstrBot 和数据库解耦的一次性异步 RCON 执行服务 |
 | `script/server_match.py` | `/mc`、`/mcdata` 的 ID、完整名称和唯一名称片段匹配及歧义提示 |
 | `script/trend_chart.py` | 像素查询间隔、显示桶 MAX、严格缺桶断线、`-1` 故障轨道、跨日线与紧凑 PNG 渲染 |
 | `script/get_server_info.py` | 轻量 `mcstatus` 查询、最终端点校验与按需 CSU 玩家列表 HTTP 请求 |
@@ -39,6 +42,7 @@
 | `/mc` | 可选名称片段或 ID | 所有人 | 全服文字摘要；唯一匹配单服时附玩家名称 |
 | `/mcadd` | 名称、地址、可选 `force` | 管理员 | 校验并添加服务器 |
 | `/mcget` | 完整名称或 ID | 管理员 | 返回服务器地址 |
+| `/mcrun` | 服务器 ID、双引号命令 | 管理员 | 通过当前群或其主群的 RCON 条目执行命令；绑定子群可用 |
 | `/mcdel` | 完整名称或 ID | 管理员 | 删除服务器并级联删除趋势，成功时返回名称与 ID |
 | `/mcup` | 完整名称或 ID、可选新名称、新地址 | 管理员 | 更新服务器配置 |
 | `/mclist` | 无 | 所有人 | 列出服务器 ID、名称和地址 |
@@ -51,13 +55,25 @@
 
 共享子群的 `/mc`、`/mcdata`、`/mclist`、`/mcget` 使用同一平台实例内主群的数据 scope；后者仍保留管理员权限。`/mcadd`、`/mcdel`、`/mcup`、`/mccleanup` 在子群中于任何解析、联网或数据库操作前拒绝。子群无参数 `/mc` 不触发主群清理。
 
+`/mcrun` 是远程执行而不是服务器配置写操作，因此主群、独立群和绑定子群均可使用，但始终要求 AstrBot `ADMIN` 权限。命令只接受数字 ID，Minecraft 命令必须完整包在 ASCII 双引号中；子群固定查找同平台主群的数据 scope 和 RCON 条目。
+
 ## 插件配置
 
-根目录 `_conf_schema.json` 使用 AstrBot `template_list` 提供多组“群额外功能配置”。为兼容 `v2.6.x`，内部保留 `shared_group_sets`、`main_group`、`main_group_id` 和 `child_group_ids`；新增 `notify_player_changes_enabled`、`notification_group_ids` 和 `notification_server_ids`。`MyPlugin.__init__()` 接收官方注入的 `AstrBotConfig` 并构建只读内存配置；保存后由 AstrBot 热重载插件，因此不需要运行时轮询配置文件。
+根目录 `_conf_schema.json` 使用两个顶层 AstrBot `template_list`。`shared_group_sets` 提供多组“群额外功能配置”；为兼容 `v2.6.x`，内部保留 `main_group`、`main_group_id` 和 `child_group_ids`，玩家通报使用 `notify_player_changes_enabled`、`notification_group_ids` 和 `notification_server_ids`。`rcon_server_configs` 独立提供多组“RCON 服务器配置”，避免依赖 AstrBot 4.26.7 对嵌套 `template_list` 的不稳定处理。`MyPlugin.__init__()` 接收官方注入的 `AstrBotConfig` 并构建只读内存配置；保存后由 AstrBot 热重载插件，因此不需要运行时轮询配置文件。
 
 启用项必须包含 Q 群号，绑定子群允许为空。解析器会裁剪空白、按原顺序去重，并拒绝重复 Q 群、跨项重复子群以及任何同时作为 Q 群和子群的群号。开启通报时，通知群和服务器 ID 都不能为空；通知群必须是当前 Q 群或其绑定子群，服务器 ID 规范化为去重正整数。服务器是否实际存在只能结合平台 scope 中的数据库配置判断，因此不存在的 ID 在采样时跳过并按加载周期警告一次，不阻止插件启动。
 
-配置是群关系和通报目标的唯一事实源。SQLite 不镜像配置或玩家名单基线，schema 保持 `5`，避免 WebUI 配置与数据库状态漂移。映射按群 ID 定义，但目标 scope 和主动消息 UMO 都保留实际 `platform_id`，同号群在不同适配器中独立运行。
+配置是群关系、通报目标和 RCON 凭据的唯一事实源。SQLite 不镜像这些配置或玩家名单基线，schema 保持 `5`，避免 WebUI 配置与数据库状态漂移。群映射按群 ID 定义，但目标 scope 和主动消息 UMO 都保留实际 `platform_id`，同号群在不同适配器中独立运行。
+
+RCON 启用项按 `(group_id, server_id)` 唯一。`group_id` 必须是拥有服务器配置的 Q 群或独立群，不能填绑定子群；`rcon_host` 允许本机、私网和公网，留空时从状态地址提取主机；`rcon_port` 为 `1..65535`。密码可直接保存，或写成 `env:NAME` 在执行时解析。环境变量缺失不阻止构造插件，服务器 ID 是否存在也延迟到具体平台 scope 的命令执行阶段检查。
+
+## RCON 执行路径
+
+`/mcrun` 先从 `event.get_message_str()` 解析完整消息，再解析群关系、检查服务器、查找配置和密码，最后才连接网络。AstrBot 4.26.7 内部存在 `GreedyStr`，但未从公共过滤器入口导出；直接解析原始消息可以保持严格双引号与转义语义，同时避免依赖 `astrbot.core.*`。
+
+`RconExecutor` 输入 `RconTarget` 和已验证命令，返回带错误阶段及 `command_may_have_run` 的结构化结果。每条命令建立一次 `mctools.AsyncRCONClient` 连接并在 `finally` 中关闭；同一 `(host, port)` 串行，全局并发 4，整个操作超时 10 秒且绝不重试。命令进入客户端发送调用后发生超时或断连时，用户回复必须表明结果不确定，避免盲目重复非幂等命令。
+
+命令载荷限制为 1446 个 UTF-8 字节，响应支持分片合并、格式码清理，并在 AstrBot 回复层限制为 3000 字符。日志不记录密码、完整命令参数或完整响应。该执行器不感知 AstrBot 权限，也不注册 AI 工具；未来调用方必须在进入执行器前自行完成授权与目标解析。协议依据和参考项目差异见 [`minecraft-rcon-development.md`](minecraft-rcon-development.md)。
 
 ## 生命周期
 
@@ -216,6 +232,7 @@ schema v3 已经聚合掉的分钟值无法恢复。升级只原样保留现有 
 - `aiosqlite >= 0.21.0,<1`：异步 SQLite。
 - `mcstatus >= 14.0.0,<15`：Minecraft Java 状态与异步 SRV 查询。
 - `aiohttp >= 3.9.0,<4`：CSU 定制玩家列表请求。
+- `mctools >= 1.4.1,<2`：异步 Source RCON 客户端、认证、响应分片和格式码清理。
 - `Pillow >= 9.1.0,<13`：趋势图渲染与 LANCZOS 下采样。
 - `tzdata >= 2025.2`：Windows 和精简镜像中的 `Asia/Shanghai` IANA 时区数据。
 
@@ -237,6 +254,7 @@ ruff check main.py script tests
 - 连续失败区间的开放、关闭、乱序事件、29 分钟压缩保留、scope 迁移和级联删除。
 - `/mc` 输出、手动趋势记录和十天清理调用边界。
 - `/mchelp` 的命令清单、权限、子群可用性和关键参数边界与运行时契约一致。
+- RCON 配置、严格双引号、1446 字节边界、主群/独立群/子群路由、认证、分片、超时、关闭、串行和绝不重试。
 - 启动/卸载、立即采样、分钟对齐、地址去重、并发、超时和防重叠。
 - 空子群、唯一绑定、通报配置规范化、Q 群/子群通知目标、平台消息路由和不存在服务器 ID 告警。
 - 通报启动基线、人数不变跳过详情、同地址详情去重、实名集合差、匿名差值、故障恢复、数据库提交顺序、发送失败/超时和 100 行上限。
@@ -256,3 +274,4 @@ ruff check main.py script tests
 4. 内置字体是 GB2312 常用中文子集，生僻汉字可能回退为空白字形；更新字形范围时需要重新核对市场包体积。
 5. NapCat 的 `retcode=1200` 是协议端发送超时，也可能由 QQ 网络、账号状态或 NapCat 版本触发；紧凑 PNG 只能降低图片上传耗时，不能替代协议端排障。
 6. 玩家进出通报只在人数组发生变化时查询名单，无法识别总人数不变的等量替换；内存基线不会补发插件停机期间的变化。
+7. RCON 是明文高权限协议，仓库内假服务只能验证协议与失败语义；真实网络、防火墙、服务端配置和 `list`、`say`、`tellraw`、`stop` 仍需部署环境冒烟。
