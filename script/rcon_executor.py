@@ -157,7 +157,9 @@ class RconExecutor:
 
             state["stage"] = "command"
             state["command_started"] = True
-            response = await client.command(command)
+            # validate_rcon_command 已按 1460 字节总包边界限制载荷；mctools
+            # 使用 >= 1460，会错误拒绝总长恰好为 1460 的合法边界包。
+            response = await client.command(command, length_check=False)
             return RconExecutionResult.succeeded(str(response or ""))
         except asyncio.CancelledError:
             raise

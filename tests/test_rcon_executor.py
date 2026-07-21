@@ -143,6 +143,17 @@ class RconExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(empty.success)
         self.assertEqual(empty.response, "")
 
+    async def test_exact_command_byte_limit_reaches_server(self):
+        command = "a" * MAX_RCON_COMMAND_BYTES
+        async with FakeRconServer() as server:
+            result = await RconExecutor().execute(
+                RconTarget(server.host, server.port, "secret"),
+                command,
+            )
+
+        self.assertTrue(result.success)
+        self.assertEqual(server.commands, [command])
+
     async def test_wrong_password_is_not_sent_as_command(self):
         async with FakeRconServer() as server:
             result = await RconExecutor().execute(
