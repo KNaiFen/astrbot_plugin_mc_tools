@@ -1,5 +1,6 @@
 import asyncio
 import time
+import unicodedata
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -22,6 +23,7 @@ from .script.group_sharing import (
     ScopeAccess,
 )
 from .script.mcdata_args import RangeParseError, parse_mcdata_arguments
+from .script.mcrun_args import McrunParseError, parse_mcrun_message
 from .script.player_notifications import (
     PlayerChange,
     PlayerNotificationState,
@@ -29,7 +31,18 @@ from .script.player_notifications import (
     detect_player_changes,
     format_player_changes,
 )
-from .script.rcon_config import RconConfigResolver
+from .script.rcon_config import (
+    RconConfigError,
+    RconConfigResolver,
+    RconPasswordError,
+    rcon_host_from_server_address,
+)
+from .script.rcon_executor import (
+    RconErrorCode,
+    RconExecutionResult,
+    RconExecutor,
+    RconTarget,
+)
 from .script.server_address import ServerAddressError, parse_server_address
 from .script.server_match import (
     find_server_matches,
@@ -48,6 +61,7 @@ MAX_STATUS_SERVERS = 50
 MAX_TREND_IMAGES = 8
 MAX_PLAYER_NAMES = 50
 MAX_PLAYER_TEXT_LENGTH = 1500
+MAX_RCON_RESPONSE_TEXT_LENGTH = 3000
 
 HELP_INFO = """
 Minecraft 服务器查询帮助
@@ -78,6 +92,13 @@ Minecraft 服务器查询帮助
 
 /mcget 完整服务器名称或 ID
   获取精确匹配服务器的地址；绑定子群读取其 Q 群的数据。
+
+管理员远程控制命令（绑定子群可用）
+
+/mcrun 服务器ID "命令"
+  通过 WebUI 中对应的 RCON 配置执行 Minecraft 命令。
+  命令必须使用 ASCII 双引号完整包围，支持空格、\" 和 \\。
+  允许执行包括 stop、op 在内的任意命令；RCON 本身不加密。
 
 服务器管理命令（仅 AstrBot 管理员，绑定子群不可用）
 
@@ -117,6 +138,7 @@ class MyPlugin(Star):
             config,
             self._group_sharing,
         )
+        self._rcon_executor = RconExecutor()
         self._database: McDatabase | None = None
         self._trend_task: asyncio.Task[None] | None = None
         self._sampling_lock: asyncio.Lock | None = None
@@ -920,6 +942,118 @@ class MyPlugin(Star):
         except Exception as exc:
             logger.exception("执行 mcget 命令时出错: %s", exc)
             yield event.plain_result("获取服务器信息时发生错误")
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("mcrun")
+    async def mcrun(self, event: AstrMessageEvent) -> MessageEventResult:
+        """在当前群或其主群的指定服务器上执行 RCON 命令。"""
+        try:
+            try:
+                arguments = parse_mcrun_message(event.get_message_str())
+            except McrunParseError as exc:
+                yield event.plain_result(str(exc))
+                return
+
+            group_id = str(event.get_group_id() or "").strip()
+            if not group_id:
+                yield event.plain_result("RCON 远程控制只能在群聊中使用")
+                return
+            access = await self._scope_access(event)
+            owner_group_id = access.main_group_id or access.group_id
+            if owner_group_id is None:
+                yield event.plain_result("无法确定当前群的 RCON 配置归属")
+                return
+
+            server = await self.database.get_server(
+                access.data_scope_id,
+                str(arguments.server_id),
+            )
+            if server is None:
+                yield event.plain_result(
+                    f"当前群没有服务器 ID {arguments.server_id}"
+                )
+                return
+            binding = self._rcon_configs.get(owner_group_id, arguments.server_id)
+            server_label = f"[{arguments.server_id}]{server['name']}"
+            if binding is None:
+                yield event.plain_result(
+                    f"{server_label} 尚未配置 RCON，请在 WebUI 的“RCON 服务器配置”中添加对应条目"
+                )
+                return
+
+            try:
+                password = binding.resolve_password()
+                rcon_host = binding.host or rcon_host_from_server_address(
+                    server.get("host")
+                )
+            except (RconConfigError, RconPasswordError) as exc:
+                yield event.plain_result(f"{server_label} RCON 配置不可用：{exc}")
+                return
+
+            started = time.monotonic()
+            result = await self._rcon_executor.execute(
+                RconTarget(rcon_host, binding.port, password),
+                arguments.command,
+            )
+            elapsed_ms = round((time.monotonic() - started) * 1000)
+            error_code = result.error_code.value if result.error_code else "none"
+            logger.info(
+                "RCON 执行: platform=%s group=%s owner_group=%s actor=%s "
+                "server_id=%s command_root=%s success=%s stage=%s code=%s "
+                "may_have_run=%s elapsed_ms=%s",
+                self._platform_identity(event, access.raw_scope_id),
+                group_id,
+                owner_group_id,
+                str(event.get_sender_id() or ""),
+                arguments.server_id,
+                arguments.command.split(maxsplit=1)[0].lower(),
+                result.success,
+                result.error_stage or "none",
+                error_code,
+                result.command_may_have_run,
+                elapsed_ms,
+            )
+            yield event.plain_result(self._format_rcon_result(server_label, result))
+        except Exception as exc:
+            logger.exception("执行 mcrun 命令时出错: %s", exc)
+            yield event.plain_result("执行 RCON 命令时发生错误")
+
+    @staticmethod
+    def _format_rcon_result(
+        server_label: str,
+        result: RconExecutionResult,
+    ) -> str:
+        if result.success:
+            response = str(result.response or "")
+            response = response.replace("\r\n", "\n").replace("\r", "\n")
+            response = "".join(
+                character
+                for character in response
+                if character == "\n"
+                or unicodedata.category(character) != "Cc"
+            ).strip()
+            if not response:
+                return f"{server_label}: 命令已发送，服务器未返回文本"
+            omitted = max(0, len(response) - MAX_RCON_RESPONSE_TEXT_LENGTH)
+            displayed = response[:MAX_RCON_RESPONSE_TEXT_LENGTH]
+            if omitted:
+                displayed += f"\n（响应过长，另有 {omitted} 个字符未显示）"
+            return f"{server_label} RCON 返回：\n{displayed}"
+
+        if result.command_may_have_run:
+            return (
+                f"{server_label}: RCON 连接在命令发送后中断，结果不确定，"
+                "命令可能已执行；插件没有自动重试"
+            )
+        if result.error_code is RconErrorCode.AUTHENTICATION:
+            return f"{server_label}: RCON 认证失败，请检查密码"
+        if result.error_code is RconErrorCode.TIMEOUT:
+            return f"{server_label}: RCON 操作超时，命令未发送"
+        if result.error_code is RconErrorCode.CONNECTION:
+            return f"{server_label}: 无法连接 RCON 服务"
+        if result.error_code is RconErrorCode.PROTOCOL:
+            return f"{server_label}: RCON 协议或响应格式错误"
+        return f"{server_label}: RCON 执行失败"
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("mcup")

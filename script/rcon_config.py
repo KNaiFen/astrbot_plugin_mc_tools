@@ -18,6 +18,7 @@ _DOMAIN_LABEL = re.compile(
     re.IGNORECASE,
 )
 _ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_BRACKETED_SERVER_ADDRESS = re.compile(r"\[([^\]]+)](?::[0-9]+)?")
 
 
 class RconConfigError(ValueError):
@@ -125,6 +126,25 @@ def normalize_rcon_host(value: Any, *, field: str = "rcon_host") -> str | None:
     if any(_DOMAIN_LABEL.fullmatch(label) is None for label in hostname.split(".")):
         raise RconConfigError(f"{field} 格式不正确")
     return hostname
+
+
+def rcon_host_from_server_address(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise RconConfigError("服务器状态地址为空，无法推导 RCON 主机")
+    raw = value.strip()
+    if raw.startswith("["):
+        match = _BRACKETED_SERVER_ADDRESS.fullmatch(raw)
+        if match is None:
+            raise RconConfigError("服务器状态地址中的 IPv6 格式不正确")
+        host = match.group(1)
+    elif raw.count(":") == 1 and raw.rsplit(":", 1)[1].isdigit():
+        host = raw.rsplit(":", 1)[0]
+    else:
+        host = raw
+    normalized = normalize_rcon_host(host, field="服务器状态地址主机")
+    if normalized is None:
+        raise RconConfigError("服务器状态地址为空，无法推导 RCON 主机")
+    return normalized
 
 
 def _normalize_password_source(value: Any, *, field: str) -> str:

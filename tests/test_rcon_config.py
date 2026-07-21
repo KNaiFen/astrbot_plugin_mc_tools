@@ -8,6 +8,7 @@ from script.rcon_config import (
     RconConfigResolver,
     RconPasswordError,
     normalize_rcon_host,
+    rcon_host_from_server_address,
 )
 
 
@@ -80,6 +81,14 @@ class RconConfigTests(unittest.TestCase):
         self.assertIsNone(normalize_rcon_host(""))
         self.assertEqual(normalize_rcon_host("192.168.1.10"), "192.168.1.10")
         self.assertEqual(normalize_rcon_host("[::1]"), "::1")
+        self.assertEqual(
+            rcon_host_from_server_address("Example.COM:25565"),
+            "example.com",
+        )
+        self.assertEqual(
+            rcon_host_from_server_address("[::1]:25565"),
+            "::1",
+        )
 
     def test_plaintext_password_is_preserved(self):
         resolver = RconConfigResolver.from_config(

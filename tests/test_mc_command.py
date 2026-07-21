@@ -173,12 +173,14 @@ class FakeEvent:
         platform_id="adapter-a",
         session_id="10001",
         sender_id="user-a",
+        message_str="",
     ):
         self.unified_msg_origin = origin
         self._group_id = group_id
         self._platform_id = platform_id
         self._session_id = session_id
         self._sender_id = sender_id
+        self._message_str = message_str
 
     def get_group_id(self):
         return self._group_id
@@ -191,6 +193,9 @@ class FakeEvent:
 
     def get_sender_id(self):
         return self._sender_id
+
+    def get_message_str(self):
+        return self._message_str
 
     def plain_result(self, text):
         return text
@@ -319,6 +324,11 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._resolved_scope_ids = set()
         self.plugin._paused_child_scope_ids = set()
         self.plugin._group_sharing = MAIN.GroupSharingResolver()
+        self.plugin._rcon_configs = MAIN.RconConfigResolver.from_config(
+            None,
+            self.plugin._group_sharing,
+        )
+        self.plugin._rcon_executor = types.SimpleNamespace(execute=AsyncMock())
         self.event = FakeEvent()
 
     async def test_all_servers_return_one_sorted_text_message_without_player_names(self):
@@ -705,6 +715,159 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
             [("10001", "9", None)],
             timestamp=180,
         )
+
+    async def test_mcrun_executes_configured_server_in_independent_group(self):
+        server = {"id": 3, "name": "三号服", "host": "play.example.com:25565"}
+        self.plugin.database.get_server.return_value = server
+        self.plugin._rcon_configs = MAIN.RconConfigResolver.from_config(
+            {
+                "rcon_server_configs": [
+                    {
+                        "enabled": True,
+                        "group_id": "10001",
+                        "server_id": 3,
+                        "rcon_host": "127.0.0.1",
+                        "rcon_port": 25575,
+                        "rcon_password": "secret",
+                    }
+                ]
+            },
+            self.plugin._group_sharing,
+        )
+        self.plugin._rcon_executor.execute.return_value = (
+            MAIN.RconExecutionResult.succeeded("Done")
+        )
+        event = FakeEvent(message_str='/mcrun 3 "say hello world"')
+
+        results = await collect_results(self.plugin.mcrun(event))
+
+        self.assertEqual(results, ["[3]三号服 RCON 返回：\nDone"])
+        self.plugin.database.get_server.assert_awaited_once_with(TEST_SCOPE_ID, "3")
+        self.plugin._rcon_executor.execute.assert_awaited_once_with(
+            MAIN.RconTarget("127.0.0.1", 25575, "secret"),
+            "say hello world",
+        )
+        self.plugin.database.record_poll_results.assert_not_awaited()
+
+    async def test_mcrun_child_uses_main_scope_and_main_binding(self):
+        configure_group_sharing(self.plugin)
+        main_scope = "session:adapter-a:GroupMessage:10000"
+        server = {"id": 3, "name": "主服", "host": "main.example.com:25565"}
+        self.plugin.database.get_server.return_value = server
+        self.plugin._rcon_configs = MAIN.RconConfigResolver.from_config(
+            {
+                "rcon_server_configs": [
+                    {
+                        "enabled": True,
+                        "group_id": "10000",
+                        "server_id": 3,
+                        "rcon_host": "",
+                        "rcon_port": 25576,
+                        "rcon_password": "env:TEST_RCON_PASSWORD",
+                    }
+                ]
+            },
+            self.plugin._group_sharing,
+        )
+        self.plugin._rcon_executor.execute.return_value = (
+            MAIN.RconExecutionResult.succeeded("")
+        )
+        event = FakeEvent(message_str='/mcrun 3 "stop"')
+
+        with patch.dict("os.environ", {"TEST_RCON_PASSWORD": "resolved"}):
+            results = await collect_results(self.plugin.mcrun(event))
+
+        self.assertEqual(results, ["[3]主服: 命令已发送，服务器未返回文本"])
+        self.plugin.database.get_server.assert_awaited_once_with(main_scope, "3")
+        self.plugin._rcon_executor.execute.assert_awaited_once_with(
+            MAIN.RconTarget("main.example.com", 25576, "resolved"),
+            "stop",
+        )
+
+    async def test_mcrun_rejects_invalid_private_and_missing_state_before_network(self):
+        invalid = FakeEvent(message_str="/mcrun 3 stop")
+        private = FakeEvent(
+            origin="adapter-a:FriendMessage:user-a",
+            group_id="",
+            session_id="user-a",
+            message_str='/mcrun 3 "stop"',
+        )
+
+        invalid_results = await collect_results(self.plugin.mcrun(invalid))
+        private_results = await collect_results(self.plugin.mcrun(private))
+
+        self.assertIn("双引号", invalid_results[0])
+        self.assertEqual(private_results, ["RCON 远程控制只能在群聊中使用"])
+        self.plugin.database.get_server.assert_not_awaited()
+        self.plugin._rcon_executor.execute.assert_not_awaited()
+
+    async def test_mcrun_reports_missing_server_config_and_environment(self):
+        event = FakeEvent(message_str='/mcrun 3 "stop"')
+        missing_server = await collect_results(self.plugin.mcrun(event))
+        self.assertEqual(missing_server, ["当前群没有服务器 ID 3"])
+
+        server = {"id": 3, "name": "三号服", "host": "play.example.com"}
+        self.plugin.database.get_server.return_value = server
+        missing_config = await collect_results(self.plugin.mcrun(event))
+        self.assertIn("尚未配置 RCON", missing_config[0])
+
+        self.plugin._rcon_configs = MAIN.RconConfigResolver.from_config(
+            {
+                "rcon_server_configs": [
+                    {
+                        "group_id": "10001",
+                        "server_id": 3,
+                        "rcon_host": "127.0.0.1",
+                        "rcon_port": 25575,
+                        "rcon_password": "env:MISSING_RCON_PASSWORD",
+                    }
+                ]
+            },
+            self.plugin._group_sharing,
+        )
+        with patch.dict("os.environ", {}, clear=True):
+            missing_environment = await collect_results(self.plugin.mcrun(event))
+        self.assertIn("MISSING_RCON_PASSWORD", missing_environment[0])
+        self.plugin._rcon_executor.execute.assert_not_awaited()
+
+    async def test_mcrun_uncertain_failure_and_response_limit_are_explicit(self):
+        server = {"id": 3, "name": "三号服", "host": "play.example.com"}
+        self.plugin.database.get_server.return_value = server
+        self.plugin._rcon_configs = MAIN.RconConfigResolver.from_config(
+            {
+                "rcon_server_configs": [
+                    {
+                        "group_id": "10001",
+                        "server_id": 3,
+                        "rcon_host": "127.0.0.1",
+                        "rcon_port": 25575,
+                        "rcon_password": "secret",
+                    }
+                ]
+            },
+            self.plugin._group_sharing,
+        )
+        event = FakeEvent(message_str='/mcrun 3 "help"')
+        self.plugin._rcon_executor.execute.return_value = MAIN.RconExecutionResult(
+            success=False,
+            error_code=MAIN.RconErrorCode.CONNECTION,
+            error_stage="command",
+            command_may_have_run=True,
+        )
+
+        uncertain = await collect_results(self.plugin.mcrun(event))
+
+        self.assertIn("结果不确定", uncertain[0])
+        self.assertIn("没有自动重试", uncertain[0])
+
+        self.plugin._rcon_executor.execute.reset_mock()
+        self.plugin._rcon_executor.execute.return_value = (
+            MAIN.RconExecutionResult.succeeded(
+                "x" * (MAIN.MAX_RCON_RESPONSE_TEXT_LENGTH + 12)
+            )
+        )
+        bounded = await collect_results(self.plugin.mcrun(event))
+        self.assertIn("另有 12 个字符未显示", bounded[0])
 
 
 class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
@@ -1850,6 +2013,7 @@ class AstrBotCommandContractTests(unittest.TestCase):
                 "/mcdel",
                 "/mcup",
                 "/mccleanup",
+                "/mcrun",
             }.issubset(command_tokens)
         )
         for expected in (
@@ -1862,6 +2026,9 @@ class AstrBotCommandContractTests(unittest.TestCase):
             "只改地址时请把当前名称填作新名称",
             "通报群可以是当前 Q 群或其绑定子群",
             "人数不变的玩家替换无法检测",
+            "管理员远程控制命令（绑定子群可用）",
+            "命令必须使用 ASCII 双引号完整包围",
+            "包括 stop、op 在内的任意命令",
         ):
             with self.subTest(expected=expected):
                 self.assertIn(expected, help_text)

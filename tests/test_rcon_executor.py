@@ -114,7 +114,12 @@ class RconExecutorTests(unittest.IsolatedAsyncioTestCase):
             validate_rcon_command("a" * MAX_RCON_COMMAND_BYTES),
             "a" * MAX_RCON_COMMAND_BYTES,
         )
-        for command in ("", "say hi\nstop", "a" * (MAX_RCON_COMMAND_BYTES + 1)):
+        for command in (
+            "",
+            "say hi\nstop",
+            "say hi\x7fstop",
+            "a" * (MAX_RCON_COMMAND_BYTES + 1),
+        ):
             with self.subTest(command_length=len(command)):
                 with self.assertRaises(RconCommandError):
                     validate_rcon_command(command)
