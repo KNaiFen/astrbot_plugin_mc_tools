@@ -49,5 +49,57 @@
         }
       }
     }
+  },
+  "rcon_server_configs": {
+    "type": "template_list",
+    "description": "RCON 服务器配置",
+    "hint": "按 Q 群号和服务器 ID 配置远程控制连接。RCON 不加密，建议仅通过本机、局域网或 VPN 连接。",
+    "default": [],
+    "templates": {
+      "rcon_server": {
+        "name": "RCON 服务器",
+        "hint": "Q 群号应填写服务器配置的拥有群；绑定子群请填写其主群号。",
+        "display_item": "group_id",
+        "hide_hint_in_list": true,
+        "items": {
+          "enabled": {
+            "type": "bool",
+            "description": "启用此 RCON 配置",
+            "default": true
+          },
+          "group_id": {
+            "type": "string",
+            "description": "Q 群号",
+            "hint": "填写拥有该服务器 ID 的主群或独立群，不能填写绑定子群。",
+            "default": ""
+          },
+          "server_id": {
+            "type": "int",
+            "description": "服务器 ID",
+            "hint": "填写该 Q 群中由 /mclist 显示的正整数服务器 ID。",
+            "default": 0
+          },
+          "rcon_host": {
+            "type": "string",
+            "description": "RCON 主机",
+            "hint": "可留空以复用服务器状态地址的主机名；端口请在下一项单独填写。",
+            "default": ""
+          },
+          "rcon_port": {
+            "type": "int",
+            "description": "RCON 端口",
+            "hint": "server.properties 中的 rcon.port，默认 25575。",
+            "default": 25575
+          },
+          "rcon_password": {
+            "type": "string",
+            "description": "RCON 密码或环境变量",
+            "hint": "直接填写会明文保存；推荐填写 env:环境变量名，例如 env:MC_RCON_10000_3。",
+            "obvious_hint": true,
+            "default": ""
+          }
+        }
+      }
+    }
   }
 }

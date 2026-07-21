@@ -29,6 +29,7 @@ from .script.player_notifications import (
     detect_player_changes,
     format_player_changes,
 )
+from .script.rcon_config import RconConfigResolver
 from .script.server_address import ServerAddressError, parse_server_address
 from .script.server_match import (
     find_server_matches,
@@ -112,6 +113,10 @@ class MyPlugin(Star):
         super().__init__(context)
         self.config = config
         self._group_sharing = GroupSharingResolver.from_config(config)
+        self._rcon_configs = RconConfigResolver.from_config(
+            config,
+            self._group_sharing,
+        )
         self._database: McDatabase | None = None
         self._trend_task: asyncio.Task[None] | None = None
         self._sampling_lock: asyncio.Lock | None = None
