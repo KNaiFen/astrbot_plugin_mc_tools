@@ -741,7 +741,7 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
 
         results = await collect_results(self.plugin.mcrun(event))
 
-        self.assertEqual(results, ["[3]三号服 RCON 返回：\nDone"])
+        self.assertEqual(results, ["[3]三号服 命令执行结果：\nDone"])
         self.plugin.database.get_server.assert_awaited_once_with(TEST_SCOPE_ID, "3")
         self.plugin._rcon_executor.execute.assert_awaited_once_with(
             MAIN.RconTarget("127.0.0.1", 25575, "secret"),

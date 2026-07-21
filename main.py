@@ -1038,7 +1038,7 @@ class MyPlugin(Star):
             displayed = response[:MAX_RCON_RESPONSE_TEXT_LENGTH]
             if omitted:
                 displayed += f"\n（响应过长，另有 {omitted} 个字符未显示）"
-            return f"{server_label} RCON 返回：\n{displayed}"
+            return f"{server_label} 命令执行结果：\n{displayed}"
 
         if result.command_may_have_run:
             return (
