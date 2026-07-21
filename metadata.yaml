@@ -1,6 +1,6 @@
 name: astrbot_plugin_mc_tools
-desc: 查询 Minecraft 服务器实时状态、玩家列表与在线人数趋势曲线
-version: v2.7.2
+desc: 查询 Minecraft 服务器状态、玩家进出、在线趋势并通过 RCON 远程控制
+version: v2.8.0
 author: 奶粉
 repo: ""
 astrbot_version: ">=4.16.0,<5.0.0"

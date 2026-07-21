@@ -8,22 +8,25 @@
 
 ## 当前状态
 
-- 当前插件版本：`v2.7.2`。
+- 当前插件版本：`v2.8.0`。
 - SQLite schema：`5`。
 - 项目当前未声明所属 Git 仓库地址；`metadata.yaml` 的 `repo` 保持为空，避免关联旧项目更新。
 - 数据目录：`data/plugin_data/astrbot_mcgetter/`。
 - 正式数据库：`mcgetter.sqlite3`。
 - AstrBot 接口资料固定到 `4.26.7`、提交 `fed29848ca0b3912ab6a8200a10cd0f2cb080f85`。
-- 运行范围：Python `>=3.10`，AstrBot `>=4.16.0,<5.0.0`；`tzdata` 保证精简环境可加载北京时间。
+- 运行范围：Python `>=3.10`，AstrBot `>=4.16.0,<5.0.0`；`mctools >=1.4.1,<2` 提供异步 RCON，`tzdata` 保证精简环境可加载北京时间。
 - 当前环境没有配置 Git 用户身份；自动化提交使用单次身份 `Codex <codex@localhost>`，不修改用户或全局配置。
 
 ## 架构摘要
 
-- `main.py`：9 个命令、统一会话 scope、SQLite 生命周期、实时查询、分钟采样、玩家进出通报和小时压缩调度。
+- `main.py`：10 个命令、统一会话 scope、SQLite 生命周期、实时查询、分钟采样、玩家进出通报、RCON 路由和小时压缩调度。
 - `script/database.py`：五表 schema v5、scope 配额、唯一地址、CRUD、趋势与失败区间事务、显示桶 MAX、分层压缩和旧 JSON 原子迁移。
 - `script/group_sharing.py`：解析 AstrBot 群额外功能配置，校验子群与通报目标，并将 scope 和主动消息路由限制在同一平台实例。
 - `script/player_notifications.py`：维护内存玩家基线，计算实名/匿名进出事件并生成最多 100 行的合并消息。
 - `script/mcdata_args.py`：`/mcdata` 参数兼容、单位与 365 天边界。
+- `script/mcrun_args.py`：`/mcrun` 原始消息、严格 ASCII 双引号、转义和 1446 字节边界解析。
+- `script/rcon_config.py`：按拥有群与服务器 ID 解析 RCON 主机、端口及明文或环境变量密码。
+- `script/rcon_executor.py`：一次性异步 RCON 连接、分片响应、同目标串行、全局并发与结构化不确定结果。
 - `script/server_match.py`：ID、完整名称、忽略大小写的唯一名称片段匹配和候选提示。
 - `script/trend_chart.py`：Grafana 式像素查询间隔、显示桶 MAX、严格桶覆盖断线、红色 `-1` 故障轨道、共线点精简、北京时间跨日线和紧凑调色板 PNG。
 - `script/get_server_info.py`：轻量 `mcstatus` 与单服查询时按需获取的 CSU 玩家列表。
@@ -45,6 +48,7 @@
 - 共享关系以 AstrBot 插件配置为唯一事实源，不写入 SQLite；子群原有数据不迁移、不合并、不删除。
 - 绑定子群允许为空；同一子群最多绑定一个 Q 群。通知群可以是当前 Q 群或其绑定子群，通报服务器 ID 为去重正整数，不存在的 ID 按实际 scope 跳过并每次加载警告一次。
 - 玩家通知基线按 `(主群 scope, server_id)` 只存内存；前后名单都完整时按集合差实名通报，否则按人数净变化匿名通报。插件重启、地址变化或故障恢复后的首次详情只建立基线。
+- RCON 配置和密码只存在 AstrBot 插件配置或进程环境，不写 SQLite；`rcon_server_configs` 按拥有群与服务器 ID 唯一，绑定子群不能成为配置所有者。
 
 ## 命令契约
 
@@ -55,6 +59,8 @@
 - 历史图不依赖服务器当前可达性；人数点或失败区间任一存在即可渲染，全服模式跳过两者都没有的服务器。
 - 趋势图标题固定为 `[ID]服务器名称`；`/mcdel` 成功回复包含数据库记录中的名称与 ID。
 - 共享子群的 `/mc`、`/mcdata`、`/mclist`、`/mcget` 读取主群 scope；`/mcadd`、`/mcdel`、`/mcup`、`/mccleanup` 在任何副作用前拒绝。
+- `/mcrun <服务器ID> "<命令>"` 仅 AstrBot 管理员群聊可用，允许任意 Minecraft 命令；绑定子群固定使用同平台主群 scope 和 RCON 条目，私聊拒绝。
+- `/mcrun` 每次只尝试一次，命令开始发送后断连或超时必须提示“结果不确定，命令可能已执行”；响应最多显示 3000 字符，不修改趋势、故障区间或通知基线。
 
 ## 后台契约
 
@@ -70,6 +76,7 @@
 - 默认由主 Agent 直接执行；只有用户当前明确要求时才使用协作代理。
 - 优先使用 `astrbot.api.*` 公共入口。
 - 网络和持久化保持异步；Pillow 渲染移到工作线程。
+- RCON 保持每命令一次连接、同目标串行、全局并发 4、总超时 10 秒且不自动重试；日志不得记录密码、完整命令参数或完整响应。
 - 每个完成任务都要验证并用中文描述提交。
 - 不覆盖或回退非当前任务改动。
 - `v1.x` 的 JSON/状态图模块已经删除；不得重新引入双持久化路径。
@@ -79,6 +86,7 @@
 - 工作规则：`AGENTS.md`
 - 项目说明：`docs/project-overview.md`
 - AstrBot 接口：`docs/astrbot-plugin-development.md`
+- RCON 依据：`docs/minecraft-rcon-development.md`
 - 长期决定：`.agents/decisions.md`
 - 下一步：`.agents/open-items.md`
 
@@ -87,6 +95,6 @@
 - 编译：`python3 -m compileall -q main.py script tests`
 - 单元测试：`python3 -m unittest discover -s tests -v`
 - 静态检查：`ruff check main.py script tests`
-- 覆盖数据库、迁移、共享配置、命令、采样生命周期、参数和 PNG 渲染。
-- CI 使用 Python 3.10/3.12，并检查依赖、154 项测试、Ruff、编译和 16 MB 市场包上限；当前 Git 归档约 2.8 MiB。
-- 真实 AstrBot 加载、权限、平台消息和热重载仍需外部测试环境。
+- 覆盖数据库、迁移、共享/RCON 配置、命令、采样生命周期、参数、假 RCON 服务和 PNG 渲染。
+- CI 使用 Python 3.10/3.12，并检查依赖、176 项测试、Ruff、编译和 16 MiB 市场包上限。
+- 真实 AstrBot 加载、权限、平台消息、热重载和 Minecraft RCON `list`、`say`、`tellraw`、`stop` 仍需外部测试环境。

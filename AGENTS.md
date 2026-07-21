@@ -9,18 +9,21 @@
 ## 开始任务
 
 1. 先读取本文件，以及 `.agents/context.md`、`.agents/decisions.md`、`.agents/open-items.md`。
-2. 涉及 AstrBot 接口时，再读取 `docs/astrbot-plugin-development.md`；涉及业务行为时读取 `docs/project-overview.md`；涉及趋势查询或图表时读取 `docs/grafana-trend-strategy.md`。
+2. 涉及 AstrBot 接口时，再读取 `docs/astrbot-plugin-development.md`；涉及业务行为时读取 `docs/project-overview.md`；涉及趋势查询或图表时读取 `docs/grafana-trend-strategy.md`；涉及 RCON 时读取 `docs/minecraft-rcon-development.md`。
 3. 执行 `git status --short --branch`，确认现有改动并保留所有非本任务改动。
 4. 先定位最小改动面，再编辑；不要顺手重构无关代码。
 
 ## 项目约束
 
-- 这是 AstrBot 的 Minecraft Java 服务器状态查询插件，当前插件版本为 `v2.7.2`，SQLite schema 版本为 `5`。
+- 这是 AstrBot 的 Minecraft Java 服务器状态查询与 RCON 远程控制插件，当前插件版本为 `v2.8.0`，SQLite schema 版本为 `5`。
 - `main.py` 中的命令名称、参数语义和权限是用户可见契约；未获明确授权时保持兼容。
 - `/mc`、`/mcdata` 可按唯一名称片段查询；ID 和完整名称优先，多结果必须拒绝执行。`/mcget`、`/mcdel`、`/mcup` 保持精确名称或 ID 语义。
-- `_conf_schema.json` 的群额外功能、子群关系和通报目标以 AstrBot 配置为唯一事实源，不得镜像到 SQLite；同一配置只在同一平台适配器实例内生效。
+- `_conf_schema.json` 的群额外功能、子群关系、通报目标和 RCON 条目以 AstrBot 配置为唯一事实源，不得镜像到 SQLite；同一配置只在同一平台适配器实例内生效。
 - 共享子群的状态、列表、地址和趋势查询使用主群 scope；增删改、清理及无参数 `/mc` 的自动清理必须保持只读。子群旧 scope 保留并暂停采样，解除共享后恢复。
 - 玩家进出通报只复用后台分钟采样：基线缺失或人数变化时才查询玩家详情，数据库提交后再推进内存基线和主动发送；不得把玩家名单持久化或让发送失败中断趋势采样。
+- `/mcrun` 仅限 AstrBot 管理员在群聊按数字 ID 使用，Minecraft 命令必须完整包在 ASCII 双引号中；绑定子群固定使用同平台主群的数据 scope 和 RCON 条目，私聊不得执行。
+- `RconExecutor` 必须保持与 AstrBot 和数据库解耦：每条命令一次连接、同目标串行、全局并发 4、总超时 10 秒且绝不自动重试。发送后异常必须保留“可能已执行”的不确定状态。
+- RCON 密码只允许来自 AstrBot 配置中的明文或 `env:NAME`，不得写入 SQLite 或日志；仓库不得提交真实密码，测试只能使用明显的固定假值。日志不得包含完整命令参数和完整响应。
 - 持久数据位于 `StarTools.get_data_dir("astrbot_mcgetter") / "mcgetter.sqlite3"`。这个目录名与 `metadata.yaml` 的插件名不同，修改时必须提供数据迁移，禁止直接改名导致旧数据不可见。
 - 旧 JSON `2.3` 及更早格式只作为首次 SQLite 迁移来源；数据库存在后不得再写旧 JSON，迁移必须保持原子性、幂等性和旧文件只读。
 - 趋势数据使用 1/10/30/60 分钟最大值分层，边界为 24 小时、7 天和 30 天；修改压缩边界、桶主键或时间语义时必须提供迁移与回归测试。
@@ -45,6 +48,7 @@
 - 存储逻辑改动需要覆盖临时目录中的读写、迁移、损坏恢复和并发场景。
 - 图片逻辑改动需要实际生成 PNG，并校验可解码、尺寸合理及关键文字不越界。
 - 命令或 AstrBot 接口改动应优先增加单元测试；能访问 AstrBot 运行环境时，再做插件加载、命令回复与热重载验证。
+- RCON 改动至少使用本地异步假服务覆盖认证、分片、超时、断连、连接关闭和不重试；真实环境按 `list`、`say`、`tellraw`、`stop` 顺序冒烟。
 - 文档改动需检查链接、版本号、提交号和文件引用。
 - 提交前检查暂存差异、调试残留和敏感信息；无法运行的验证必须明确记录。
 
