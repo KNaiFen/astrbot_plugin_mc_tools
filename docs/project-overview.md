@@ -22,7 +22,7 @@
 | `script/player_notifications.py` | 玩家名单基线、实名/匿名进出差异和有界通知文本 |
 | `script/mcdata_args.py` | `/mcdata` 时间范围、单位、上限和单参数 ID 歧义解析 |
 | `script/mcrun_args.py` | `/mcrun` 原始消息、严格双引号、转义和命令载荷解析 |
-| `script/rcon_config.py` | 按拥有群与服务器 ID 解析 RCON 主机、端口和密码来源 |
+| `script/rcon_config.py` | 解析按群组织的 RCON 服务器 JSON、独立连接参数及旧单服配置迁移 |
 | `script/rcon_executor.py` | 与 AstrBot 和数据库解耦的一次性异步 RCON 执行服务 |
 | `script/server_match.py` | `/mc`、`/mcdata` 的 ID、完整名称和唯一名称片段匹配及歧义提示 |
 | `script/trend_chart.py` | 像素查询间隔、显示桶 MAX、严格缺桶断线、`-1` 故障轨道、跨日线与紧凑 PNG 渲染 |
@@ -59,13 +59,15 @@
 
 ## 插件配置
 
-根目录 `_conf_schema.json` 使用两个顶层 AstrBot `template_list`。`shared_group_sets` 提供多组“群额外功能配置”；为兼容 `v2.6.x`，内部保留 `main_group`、`main_group_id` 和 `child_group_ids`，玩家通报使用 `notify_player_changes_enabled`、`notification_group_ids` 和 `notification_server_ids`。`rcon_server_configs` 独立提供多组“RCON 服务器配置”，避免依赖 AstrBot 4.26.7 对嵌套 `template_list` 的不稳定处理。`MyPlugin.__init__()` 接收官方注入的 `AstrBotConfig` 并构建只读内存配置；保存后由 AstrBot 热重载插件，因此不需要运行时轮询配置文件。
+根目录 `_conf_schema.json` 使用两个顶层 AstrBot `template_list`。`shared_group_sets` 提供多组“群额外功能配置”；为兼容 `v2.6.x`，内部保留 `main_group`、`main_group_id` 和 `child_group_ids`，玩家通报使用 `notify_player_changes_enabled`、`notification_group_ids` 和 `notification_server_ids`。`rcon_server_configs` 的每个外层条目对应一个 Q 群，条目内使用启用 JSON 编辑器的 `text` 字段 `servers` 保存多台服务器，避免依赖 AstrBot 4.26.7 对嵌套 `template_list` 的不稳定处理。`MyPlugin.__init__()` 接收官方注入的 `AstrBotConfig` 并构建只读内存配置；保存后由 AstrBot 热重载插件，因此不需要运行时轮询配置文件。
 
 启用项必须包含 Q 群号，绑定子群允许为空。解析器会裁剪空白、按原顺序去重，并拒绝重复 Q 群、跨项重复子群以及任何同时作为 Q 群和子群的群号。开启通报时，通知群和服务器 ID 都不能为空；通知群必须是当前 Q 群或其绑定子群，服务器 ID 规范化为去重正整数。服务器是否实际存在只能结合平台 scope 中的数据库配置判断，因此不存在的 ID 在采样时跳过并按加载周期警告一次，不阻止插件启动。
 
 配置是群关系、通报目标和 RCON 凭据的唯一事实源。SQLite 不镜像这些配置或玩家名单基线，schema 保持 `5`，避免 WebUI 配置与数据库状态漂移。群映射按群 ID 定义，但目标 scope 和主动消息 UMO 都保留实际 `platform_id`，同号群在不同适配器中独立运行。
 
-RCON 启用项按 `(group_id, server_id)` 唯一。`group_id` 必须是拥有服务器配置的 Q 群或独立群，不能填绑定子群；`rcon_host` 允许本机、私网和公网，留空时从状态地址提取主机；`rcon_port` 为 `1..65535`。密码可直接保存，或写成 `env:NAME` 在执行时解析。环境变量缺失不阻止构造插件，服务器 ID 是否存在也延迟到具体平台 scope 的命令执行阶段检查。
+RCON 外层群配置按 `group_id` 唯一，内层服务器按 `(group_id, server_id)` 唯一；每个内层对象分别保存 `rcon_host`、`rcon_port` 和 `rcon_password`，没有群级共享连接参数。`group_id` 必须是拥有服务器配置的 Q 群或独立群，不能填绑定子群；`rcon_host` 允许本机、私网和公网，留空时只从该 ID 对应的状态地址提取主机；`rcon_port` 为 `1..65535`。密码可直接保存，或写成 `env:NAME` 在执行时解析。环境变量缺失不阻止构造插件，服务器 ID 是否存在也延迟到具体平台 scope 的命令执行阶段检查。
+
+`v2.8.x` 的平铺单服条目在构造阶段按 Q 群分组，完整校验成功后由 `initialize()` 异步写回 AstrBot 配置；每台旧条目的地址、端口、密码和启用状态原样进入对应服务器对象。迁移校验失败会恢复原配置并阻止加载，异步保存失败只记录警告且保留本轮内存配置，下次启动继续尝试。
 
 ## RCON 执行路径
 
@@ -79,8 +81,8 @@ RCON 启用项按 `(group_id, server_id)` 唯一。`group_id` 必须是拥有服
 
 ### 初始化
 
-1. `initialize()` 获取 `StarTools.get_data_dir("astrbot_mcgetter")`。
-2. `McDatabase.open_or_migrate()` 在同一事件循环内串行打开数据库；数据库不存在时先迁移旧 JSON。
+1. `initialize()` 先异步保存已经完成校验的旧 RCON 配置合并结果。
+2. 获取 `StarTools.get_data_dir("astrbot_mcgetter")`，由 `McDatabase.open_or_migrate()` 在同一事件循环内串行打开数据库；数据库不存在时先迁移旧 JSON。
 3. 清空会话迁移、已暂停子群 scope、通知基线和告警缓存，创建采样锁与容量为 8 的查询信号量。
 4. 保存 `_sampling_loop()` 的任务句柄并启动。循环第一步立即识别共享子群旧 scope、关闭其开放故障并从采样目标中排除，同时为可主动发送的通报服务器查询详情并静默建立基线。
 
@@ -254,7 +256,7 @@ ruff check main.py script tests
 - 连续失败区间的开放、关闭、乱序事件、29 分钟压缩保留、scope 迁移和级联删除。
 - `/mc` 输出、手动趋势记录和十天清理调用边界。
 - `/mchelp` 的命令清单、权限、子群可用性和关键参数边界与运行时契约一致。
-- RCON 配置、严格双引号、1446 字节边界、主群/独立群/子群路由、认证、分片、超时、关闭、串行和绝不重试。
+- 按群多服务器 RCON JSON、独立地址/端口/密码选择、旧配置合并、严格双引号、1446 字节边界、主群/独立群/子群路由、认证、分片、超时、关闭、串行和绝不重试。
 - 启动/卸载、立即采样、分钟对齐、地址去重、并发、超时和防重叠。
 - 空子群、唯一绑定、通报配置规范化、Q 群/子群通知目标、平台消息路由和不存在服务器 ID 告警。
 - 通报启动基线、人数不变跳过详情、同地址详情去重、实名集合差、匿名差值、故障恢复、数据库提交顺序、发送失败/超时和 100 行上限。

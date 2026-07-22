@@ -25,7 +25,7 @@
 - `script/player_notifications.py`：维护内存玩家基线，计算实名/匿名进出事件并生成最多 100 行的合并消息。
 - `script/mcdata_args.py`：`/mcdata` 参数兼容、单位与 365 天边界。
 - `script/mcrun_args.py`：`/mcrun` 原始消息、严格 ASCII 双引号、转义和 1446 字节边界解析。
-- `script/rcon_config.py`：按拥有群与服务器 ID 解析 RCON 主机、端口及明文或环境变量密码。
+- `script/rcon_config.py`：解析每群一项的 RCON 服务器 JSON，为每个服务器 ID 保存独立主机、端口和密码，并迁移旧单服条目。
 - `script/rcon_executor.py`：一次性异步 RCON 连接、分片响应、同目标串行、全局并发与结构化不确定结果。
 - `script/server_match.py`：ID、完整名称、忽略大小写的唯一名称片段匹配和候选提示。
 - `script/trend_chart.py`：Grafana 式像素查询间隔、显示桶 MAX、严格桶覆盖断线、红色 `-1` 故障轨道、共线点精简、北京时间跨日线和紧凑调色板 PNG。
@@ -48,7 +48,7 @@
 - 共享关系以 AstrBot 插件配置为唯一事实源，不写入 SQLite；子群原有数据不迁移、不合并、不删除。
 - 绑定子群允许为空；同一子群最多绑定一个 Q 群。通知群可以是当前 Q 群或其绑定子群，通报服务器 ID 为去重正整数，不存在的 ID 按实际 scope 跳过并每次加载警告一次。
 - 玩家通知基线按 `(主群 scope, server_id)` 只存内存；前后名单都完整时按集合差实名通报，否则按人数净变化匿名通报。插件重启、地址变化或故障恢复后的首次详情只建立基线。
-- RCON 配置和密码只存在 AstrBot 插件配置或进程环境，不写 SQLite；`rcon_server_configs` 按拥有群与服务器 ID 唯一，绑定子群不能成为配置所有者。
+- RCON 配置和密码只存在 AstrBot 插件配置或进程环境，不写 SQLite；`rcon_server_configs` 外层每个拥有群只允许一项，内层服务器 JSON 按 `(拥有群, 服务器 ID)` 唯一，每台服务器连接参数独立，绑定子群不能成为配置所有者。
 
 ## 命令契约
 
@@ -95,6 +95,6 @@
 - 编译：`python3 -m compileall -q main.py script tests`
 - 单元测试：`python3 -m unittest discover -s tests -v`
 - 静态检查：`ruff check main.py script tests`
-- 覆盖数据库、迁移、共享/RCON 配置、命令、采样生命周期、参数、假 RCON 服务和 PNG 渲染。
+- 覆盖数据库、迁移、共享/RCON 多服务器配置、旧 RCON 条目合并、命令、采样生命周期、参数、假 RCON 服务和 PNG 渲染。
 - CI 使用 Python 3.10/3.12，并检查依赖、176 项测试、Ruff、编译和 16 MiB 市场包上限。
 - 真实 AstrBot 加载、权限、平台消息、热重载和 Minecraft RCON `list`、`say`、`tellraw`、`stop` 仍需外部测试环境。

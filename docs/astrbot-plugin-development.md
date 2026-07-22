@@ -129,13 +129,16 @@ class ConfigPlugin(Star):
 本项目使用的配置类型：
 
 - `template_list`：从 AstrBot `4.10.4` 起支持，适合添加多组同结构条目；本项目最低版本 `4.16.0` 可直接使用。
-- `bool`、`string`、`int`、`list`：分别承载启用开关、Q 群号、RCON 主机/密码、端口/服务器 ID、绑定子群和通知列表。
+- `bool`、`string`、`int`、`list`、`text`：分别承载启用开关、Q 群号、普通数值与列表，以及多行 RCON 服务器 JSON。
+- `editor_mode`、`editor_language`：让 `text` 字段使用 JSON 代码编辑器；AstrBot 4.26.7 Dashboard 的 `ConfigItemRenderer` 直接支持该组合。
 - `display_item`：在折叠条目中显示 Q 群号，便于区分多套群功能配置。
 - `default`：未配置时 `shared_group_sets=[]`、`rcon_server_configs=[]`，保持旧版逐会话隔离且不开放远程控制。
 
-本项目为兼容既有配置继续使用根键 `shared_group_sets` 和模板键 `main_group`，但 WebUI 显示为“群额外功能配置”和“Q 群额外功能”。`child_group_ids` 默认空列表，不是必填项；玩家通报使用独立布尔开关及两个列表字段，跨字段约束由插件构造函数中的同步解析器校验。RCON 使用第二个顶层 `template_list`：`rcon_server_configs`，不依赖嵌套模板列表。Dashboard schema 只负责字段形状和默认值，不能验证“通知群必须是当前 Q 群或其绑定子群”“RCON 配置不能归属绑定子群”或“服务器 ID 是否存在于某个平台 scope”。
+本项目为兼容既有配置继续使用根键 `shared_group_sets` 和模板键 `main_group`，但 WebUI 显示为“群额外功能配置”和“Q 群额外功能”。`child_group_ids` 默认空列表，不是必填项；玩家通报使用独立布尔开关及两个列表字段，跨字段约束由插件构造函数中的同步解析器校验。RCON 使用第二个顶层 `template_list`：`rcon_server_configs`，每项对应一个 Q 群；项内 `servers` 是启用 JSON 编辑器的 `text`，每个数组对象保存一台服务器的独立连接参数。这样不依赖嵌套 `template_list`，也不要求多台服务器共用地址或端口。Dashboard schema 只负责字段形状和默认值，不能验证“通知群必须是当前 Q 群或其绑定子群”“RCON 配置不能归属绑定子群”或“服务器 ID 是否存在于某个平台 scope”。
 
-AstrBot 4.26.7 的插件 schema 没有独立的密码或密钥字段类型，`rcon_password` 只能使用普通 `string`。因此直接填写的密码会明文写入插件配置 JSON；WebUI 提示优先使用 `env:环境变量名`，插件在执行命令时再解析进程环境。环境变量引用的语法错误会阻止加载，但引用存在而变量尚未设置不会阻止插件启动。
+AstrBot 4.26.7 的插件 schema 没有独立的密码或密钥字段类型，内层 JSON 的 `rcon_password` 最终仍保存在普通文本中。因此直接填写的密码会明文写入插件配置 JSON；WebUI 提示优先使用 `env:环境变量名`，插件在执行命令时再解析进程环境。环境变量引用的语法错误会阻止加载，但引用存在而变量尚未设置不会阻止插件启动。
+
+`AstrBotConfig.save_config_async()` 在该基线中会在线程中原子写入配置快照并返回该快照是否实际提交。本项目只用它持久化 `v2.8.x` 平铺 RCON 条目到按群 JSON 的自动合并结果：返回 `False` 表示更新版本的配置快照已经提交，不再用旧迁移覆盖；抛出异常时保留重试标记并在下一次启动继续尝试。
 
 AstrBot `4.26.7` 的 Dashboard 在配置格式校验并保存后，会调用 `plugin_manager.reload(plugin_name)` 热重载插件。插件应在构造函数中完成同步配置校验，在 `initialize()` 中建立依赖数据库的运行状态；不要自行监听或重复写入 AstrBot 配置文件。
 
@@ -282,7 +285,7 @@ await self.delete_kv_data("key")
 | 当前用法 | 4.26.7 状态 | 后续动作 |
 | --- | --- | --- |
 | `Star`、`Context`、`StarTools` | 公共 API，存在 | 保留 |
-| `_conf_schema.json`、`AstrBotConfig` | 公共插件配置机制，存在 | 用于群额外功能、通报目标和 RCON 条目，保存后依赖官方热重载 |
+| `_conf_schema.json`、`AstrBotConfig` | 公共插件配置机制，`text` 编辑器与异步保存均存在 | 用于群额外功能、通报目标、按群 RCON JSON 和旧配置合并，WebUI 保存后依赖官方热重载 |
 | 原始消息解析 `/mcrun` | `get_message_str()` 为公共事件接口；`GreedyStr` 未公共导出 | 处理器保持无参数签名，独立解析严格引号命令 |
 | `@filter.command` | 公共 API，存在 | 保留并补命令测试 |
 | `@filter.permission_type(ADMIN)` | 公共 API，存在 | 保留，确认每个命令的权限意图 |
