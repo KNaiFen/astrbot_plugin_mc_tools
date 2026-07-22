@@ -35,6 +35,7 @@ from .script.rcon_config import (
     RconConfigError,
     RconConfigResolver,
     RconPasswordError,
+    migrate_legacy_rcon_config,
     rcon_host_from_server_address,
 )
 from .script.rcon_executor import (
@@ -97,6 +98,7 @@ Minecraft 服务器查询帮助
 
 /mcrun 服务器ID "命令"
   通过 WebUI 中对应的 RCON 配置执行 Minecraft 命令。
+  同一个 Q 群配置项可填写多台服务器，每台连接参数相互独立。
   命令必须使用 ASCII 双引号完整包围，支持空格、\" 和 \\。
   允许执行包括 stop、op 在内的任意命令；RCON 本身不加密。
 
@@ -134,10 +136,20 @@ class MyPlugin(Star):
         super().__init__(context)
         self.config = config
         self._group_sharing = GroupSharingResolver.from_config(config)
-        self._rcon_configs = RconConfigResolver.from_config(
-            config,
-            self._group_sharing,
+        original_rcon_configs = (
+            config.get("rcon_server_configs") if config is not None else None
         )
+        rcon_config_migrated = migrate_legacy_rcon_config(config)
+        try:
+            self._rcon_configs = RconConfigResolver.from_config(
+                config,
+                self._group_sharing,
+            )
+        except Exception:
+            if rcon_config_migrated and config is not None:
+                config["rcon_server_configs"] = original_rcon_configs
+            raise
+        self._rcon_config_migrated = rcon_config_migrated
         self._rcon_executor = RconExecutor()
         self._database: McDatabase | None = None
         self._trend_task: asyncio.Task[None] | None = None
@@ -158,6 +170,33 @@ class MyPlugin(Star):
         async with self._lifecycle_lock:
             if self._database is not None:
                 return
+
+            if self._rcon_config_migrated:
+                save_config_async = getattr(self.config, "save_config_async", None)
+                save_config = getattr(self.config, "save_config", None)
+                migration_saved = True
+                save_available = callable(save_config_async) or callable(save_config)
+                try:
+                    if callable(save_config_async):
+                        migration_saved = await save_config_async() is not False
+                    elif callable(save_config):
+                        await asyncio.to_thread(save_config)
+                except Exception as exc:
+                    logger.warning("保存 RCON 多服务器配置迁移失败: %s", exc)
+                else:
+                    if not save_available:
+                        self._rcon_config_migrated = False
+                        logger.warning(
+                            "当前配置对象不支持保存，RCON 多服务器迁移仅在内存生效"
+                        )
+                    elif migration_saved:
+                        self._rcon_config_migrated = False
+                        logger.info(
+                            "已将旧版 RCON 单服条目合并为按群多服务器配置"
+                        )
+                    else:
+                        self._rcon_config_migrated = False
+                        logger.warning("RCON 多服务器配置迁移保存被更新版本取代")
 
             data_dir = StarTools.get_data_dir(PLUGIN_DATA_NAME)
             try:
@@ -977,7 +1016,8 @@ class MyPlugin(Star):
             server_label = f"[{arguments.server_id}]{server['name']}"
             if binding is None:
                 yield event.plain_result(
-                    f"{server_label} 尚未配置 RCON，请在 WebUI 的“RCON 服务器配置”中添加对应条目"
+                    f"{server_label} 尚未配置 RCON，请在 WebUI 的“RCON 服务器配置”中"
+                    f"将该服务器加入 Q 群 {owner_group_id} 的服务器连接列表"
                 )
                 return
 

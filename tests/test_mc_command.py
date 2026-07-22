@@ -1,6 +1,7 @@
 import asyncio
 import importlib.util
 import inspect
+import json
 import logging
 import sys
 import types
@@ -748,6 +749,49 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
             "say hello world",
         )
         self.plugin.database.record_poll_results.assert_not_awaited()
+
+    async def test_mcrun_selects_independent_connection_from_group_config(self):
+        server = {"id": 14, "name": "十四号服", "host": "play.example.com:25565"}
+        self.plugin.database.get_server.return_value = server
+        self.plugin._rcon_configs = MAIN.RconConfigResolver.from_config(
+            {
+                "rcon_server_configs": [
+                    {
+                        "enabled": True,
+                        "group_id": "10001",
+                        "servers": json.dumps(
+                            [
+                                {
+                                    "server_id": 1,
+                                    "rcon_host": "127.0.0.1",
+                                    "rcon_port": 25571,
+                                    "rcon_password": "one",
+                                },
+                                {
+                                    "server_id": 14,
+                                    "rcon_host": "192.168.1.14",
+                                    "rcon_port": 25574,
+                                    "rcon_password": "fourteen",
+                                },
+                            ]
+                        ),
+                    }
+                ]
+            },
+            self.plugin._group_sharing,
+        )
+        self.plugin._rcon_executor.execute.return_value = (
+            MAIN.RconExecutionResult.succeeded("Done")
+        )
+        event = FakeEvent(message_str='/mcrun 14 "list"')
+
+        results = await collect_results(self.plugin.mcrun(event))
+
+        self.assertEqual(results, ["[14]十四号服 命令执行结果：\nDone"])
+        self.plugin._rcon_executor.execute.assert_awaited_once_with(
+            MAIN.RconTarget("192.168.1.14", 25574, "fourteen"),
+            "list",
+        )
 
     async def test_mcrun_child_uses_main_scope_and_main_binding(self):
         configure_group_sharing(self.plugin)
@@ -1877,6 +1921,133 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(plugin._trend_task)
         self.assertIsNone(plugin._database)
 
+    async def test_initialize_persists_legacy_rcon_grouping_once(self):
+        class SaveableConfig(dict):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.save_config_async = AsyncMock(return_value=True)
+
+        config = SaveableConfig(
+            rcon_server_configs=[
+                {
+                    "group_id": "10001",
+                    "server_id": 1,
+                    "rcon_host": "127.0.0.1",
+                    "rcon_port": 25571,
+                    "rcon_password": "one",
+                },
+                {
+                    "group_id": "10001",
+                    "server_id": 14,
+                    "rcon_host": "192.168.1.14",
+                    "rcon_port": 25574,
+                    "rcon_password": "fourteen",
+                },
+            ]
+        )
+        database = make_database_mock()
+        started = asyncio.Event()
+
+        async def loop():
+            started.set()
+            await asyncio.Event().wait()
+
+        plugin = MAIN.MyPlugin(None, config=config)
+        plugin._sampling_loop = loop
+        self.assertTrue(plugin._rcon_config_migrated)
+        config.save_config_async.assert_not_awaited()
+
+        with patch.object(
+            MAIN.McDatabase,
+            "open_or_migrate",
+            AsyncMock(return_value=database),
+        ):
+            await plugin.initialize()
+            await asyncio.wait_for(started.wait(), timeout=1)
+            await plugin.initialize()
+            await plugin.terminate()
+
+        config.save_config_async.assert_awaited_once_with()
+        self.assertFalse(plugin._rcon_config_migrated)
+        self.assertEqual(plugin._rcon_configs.get("10001", 1).port, 25571)
+        self.assertEqual(plugin._rcon_configs.get("10001", 14).port, 25574)
+
+    async def test_initialize_keeps_runtime_migration_when_save_is_superseded(self):
+        class SaveableConfig(dict):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.save_config_async = AsyncMock(return_value=False)
+
+        config = SaveableConfig(
+            rcon_server_configs=[
+                {
+                    "group_id": "10001",
+                    "server_id": 14,
+                    "rcon_host": "192.168.1.14",
+                    "rcon_port": 25574,
+                    "rcon_password": "fourteen",
+                }
+            ]
+        )
+        database = make_database_mock()
+
+        plugin = MAIN.MyPlugin(None, config=config)
+        plugin._sampling_loop = AsyncMock(side_effect=asyncio.CancelledError)
+
+        with (
+            patch.object(
+                MAIN.McDatabase,
+                "open_or_migrate",
+                AsyncMock(return_value=database),
+            ),
+            self.assertLogs(MAIN.logger, level="WARNING") as logs,
+        ):
+            await plugin.initialize()
+            await plugin.terminate()
+
+        config.save_config_async.assert_awaited_once_with()
+        self.assertFalse(plugin._rcon_config_migrated)
+        self.assertEqual(plugin._rcon_configs.get("10001", 14).port, 25574)
+        self.assertTrue(any("被更新版本取代" in message for message in logs.output))
+
+    async def test_initialize_keeps_runtime_migration_when_save_fails(self):
+        class SaveableConfig(dict):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.save_config_async = AsyncMock(side_effect=OSError("disk full"))
+
+        config = SaveableConfig(
+            rcon_server_configs=[
+                {
+                    "group_id": "10001",
+                    "server_id": 14,
+                    "rcon_host": "192.168.1.14",
+                    "rcon_port": 25574,
+                    "rcon_password": "fourteen",
+                }
+            ]
+        )
+        database = make_database_mock()
+
+        plugin = MAIN.MyPlugin(None, config=config)
+        plugin._sampling_loop = AsyncMock(side_effect=asyncio.CancelledError)
+
+        with (
+            patch.object(
+                MAIN.McDatabase,
+                "open_or_migrate",
+                AsyncMock(return_value=database),
+            ),
+            self.assertLogs(MAIN.logger, level="WARNING") as logs,
+        ):
+            await plugin.initialize()
+            await plugin.terminate()
+
+        config.save_config_async.assert_awaited_once_with()
+        self.assertTrue(plugin._rcon_config_migrated)
+        self.assertEqual(plugin._rcon_configs.get("10001", 14).port, 25574)
+        self.assertTrue(any("保存 RCON 多服务器配置迁移失败" in message for message in logs.output))
+
     async def test_concurrent_initialize_creates_only_one_database_and_task(self):
         database = make_database_mock()
         started = asyncio.Event()
@@ -2027,6 +2198,7 @@ class AstrBotCommandContractTests(unittest.TestCase):
             "通报群可以是当前 Q 群或其绑定子群",
             "人数不变的玩家替换无法检测",
             "管理员远程控制命令（绑定子群可用）",
+            "同一个 Q 群配置项可填写多台服务器",
             "命令必须使用 ASCII 双引号完整包围",
             "包括 stop、op 在内的任意命令",
         ):
@@ -2056,6 +2228,26 @@ class AstrBotCommandContractTests(unittest.TestCase):
         )
 
         self.assertEqual(plugin._group_sharing.main_group_for("101"), "100")
+
+    def test_invalid_legacy_rcon_migration_restores_original_config(self):
+        entries = [
+            {
+                "group_id": "100",
+                "server_id": 3,
+                "rcon_password": "secret",
+            },
+            {
+                "group_id": "100",
+                "server_id": 4,
+                "rcon_password": "",
+            },
+        ]
+        config = {"rcon_server_configs": entries}
+
+        with self.assertRaisesRegex(MAIN.RconConfigError, "不能为空"):
+            MAIN.MyPlugin(None, config=config)
+
+        self.assertIs(config["rcon_server_configs"], entries)
 
     def test_required_command_parameters_keep_runtime_types(self):
         required_parameters = {
