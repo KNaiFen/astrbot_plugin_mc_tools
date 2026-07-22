@@ -247,7 +247,7 @@ def migrate_legacy_rcon_config(config: MutableMapping[str, Any] | None) -> bool:
         first_index = group_entries[0][0]
         migratable[first_index] = {
             "__template_key": "rcon_server",
-            "enabled": True,
+            "enabled": any(entry.get("enabled", True) for _, entry, _ in group_entries),
             "group_id": group_id,
             "servers": json.dumps(servers, ensure_ascii=False, indent=2),
         }

@@ -193,6 +193,18 @@ class RconConfigTests(unittest.TestCase):
         records = json.loads(config["rcon_server_configs"][0]["servers"])
         self.assertEqual(records[0]["server_id"], 14)
 
+    def test_disabled_legacy_child_entry_remains_ignored_after_migration(self):
+        config = {
+            "rcon_server_configs": [
+                rcon_entry(enabled=False, group_id="10001"),
+            ]
+        }
+
+        self.assertTrue(migrate_legacy_rcon_config(config))
+        self.assertFalse(config["rcon_server_configs"][0]["enabled"])
+        resolver = RconConfigResolver.from_config(config, self.sharing)
+        self.assertEqual(resolver.configs, ())
+
     def test_empty_host_and_private_ip_are_allowed(self):
         self.assertIsNone(normalize_rcon_host(""))
         self.assertEqual(normalize_rcon_host("192.168.1.10"), "192.168.1.10")
