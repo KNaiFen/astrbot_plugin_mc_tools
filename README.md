@@ -2,7 +2,7 @@
 
 适用于 AstrBot 的 Minecraft Java 服务器状态、在线人数趋势、玩家进出通报与 RCON 远程控制插件。`/mc` 使用多行文字查询当前状态，`/mcdata` 使用按图宽聚合的时间序列曲线展示历史人数和服务器故障区间，AstrBot 管理员可通过 `/mcrun` 向已配置的服务器发送 Minecraft 命令。
 
-当前版本：`v2.8.0`，完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：`v2.9.0`，完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 功能概览
 

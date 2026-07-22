@@ -8,7 +8,7 @@
 
 ## 当前状态
 
-- 当前插件版本：`v2.8.0`。
+- 当前插件版本：`v2.9.0`。
 - SQLite schema：`5`。
 - 项目当前未声明所属 Git 仓库地址；`metadata.yaml` 的 `repo` 保持为空，避免关联旧项目更新。
 - 数据目录：`data/plugin_data/astrbot_mcgetter/`。
@@ -96,5 +96,5 @@
 - 单元测试：`python3 -m unittest discover -s tests -v`
 - 静态检查：`ruff check main.py script tests`
 - 覆盖数据库、迁移、共享/RCON 多服务器配置、旧 RCON 条目合并、命令、采样生命周期、参数、假 RCON 服务和 PNG 渲染。
-- CI 使用 Python 3.10/3.12，并检查依赖、176 项测试、Ruff、编译和 16 MiB 市场包上限。
+- CI 使用 Python 3.10/3.12，并检查依赖、187 项测试、Ruff、编译和 16 MiB 市场包上限。
 - 真实 AstrBot 加载、权限、平台消息、热重载和 Minecraft RCON `list`、`say`、`tellraw`、`stop` 仍需外部测试环境。
