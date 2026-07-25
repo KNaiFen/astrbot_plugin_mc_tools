@@ -63,6 +63,7 @@ MAX_TREND_IMAGES = 8
 MAX_PLAYER_NAMES = 50
 MAX_PLAYER_TEXT_LENGTH = 1500
 MAX_RCON_RESPONSE_TEXT_LENGTH = 3000
+MAX_RCON_LIST_TEXT_LENGTH = 3000
 
 HELP_INFO = """
 Minecraft 服务器查询帮助
@@ -102,6 +103,10 @@ Minecraft 服务器查询帮助
   名称片段匹配多台时拒绝执行，请改用完整名称或 ID。
   命令必须使用 ASCII 双引号完整包围，支持空格、\" 和 \\。
   允许执行包括 stop、op 在内的任意命令；RCON 本身不加密。
+
+/mcrunlist
+  列出当前群已启用的 RCON 服务器、主机和端口，不显示密码。
+  绑定子群读取其主群的 RCON 配置。
 
 服务器管理命令（仅 AstrBot 管理员，绑定子群不可用）
 
@@ -1067,6 +1072,81 @@ class MyPlugin(Star):
         except Exception as exc:
             logger.exception("执行 mcrun 命令时出错: %s", exc)
             yield event.plain_result("执行 RCON 命令时发生错误")
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("mcrunlist")
+    async def mcrunlist(self, event: AstrMessageEvent) -> MessageEventResult:
+        """列出当前群或其主群已启用的 RCON 服务器，不显示密码。"""
+        try:
+            group_id = str(event.get_group_id() or "").strip()
+            if not group_id:
+                yield event.plain_result("RCON 远程控制只能在群聊中使用")
+                return
+            access = await self._scope_access(event)
+            owner_group_id = access.main_group_id or access.group_id
+            if owner_group_id is None:
+                yield event.plain_result("无法确定当前群的 RCON 配置归属")
+                return
+
+            bindings = self._rcon_configs.for_group(owner_group_id)
+            if not bindings:
+                yield event.plain_result("当前群尚未配置可用的 RCON 服务器")
+                return
+            servers = await self.database.get_all_servers(access.data_scope_id)
+            yield event.plain_result(
+                self._format_rcon_server_list(
+                    owner_group_id,
+                    bindings,
+                    servers,
+                )
+            )
+        except Exception as exc:
+            logger.exception("执行 mcrunlist 命令时出错: %s", exc)
+            yield event.plain_result("获取 RCON 服务器列表时发生错误")
+
+    @staticmethod
+    def _format_rcon_endpoint(host: str, port: int) -> str:
+        if ":" in host:
+            return f"[{host}]:{port}"
+        return f"{host}:{port}"
+
+    @classmethod
+    def _format_rcon_server_list(
+        cls,
+        owner_group_id: str,
+        bindings: tuple[Any, ...],
+        servers: Dict[str, Dict[str, Any]],
+    ) -> str:
+        lines = [f"Q 群 {owner_group_id} 的 RCON 服务器："]
+        for index, binding in enumerate(bindings):
+            server_id = int(binding.server_id)
+            server = servers.get(str(server_id))
+            if server is None:
+                server_label = f"[{server_id}]（当前服务器配置不存在）"
+            else:
+                server_label = f"[{server_id}]{server['name']}"
+
+            if binding.host is not None:
+                endpoint = cls._format_rcon_endpoint(binding.host, binding.port)
+            elif server is None:
+                endpoint = f"使用状态地址主机（端口 {binding.port}）"
+            else:
+                try:
+                    endpoint = cls._format_rcon_endpoint(
+                        rcon_host_from_server_address(server.get("host")),
+                        binding.port,
+                    )
+                    endpoint += "（使用状态地址主机）"
+                except RconConfigError:
+                    endpoint = f"状态地址主机不可用（端口 {binding.port}）"
+
+            line = f"{server_label}: {endpoint}"
+            if len("\n".join([*lines, line])) > MAX_RCON_LIST_TEXT_LENGTH:
+                remaining = len(bindings) - index
+                lines.append(f"另有 {remaining} 台已配置服务器未显示")
+                break
+            lines.append(line)
+        return "\n".join(lines)
 
     @staticmethod
     def _format_rcon_result(

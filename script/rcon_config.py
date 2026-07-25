@@ -349,6 +349,15 @@ class RconConfigResolver:
         self._by_server = {
             (config.group_id, config.server_id): config for config in configs
         }
+        by_group: dict[str, list[RconServerConfig]] = {}
+        for config in configs:
+            by_group.setdefault(config.group_id, []).append(config)
+        self._by_group = {
+            group_id: tuple(
+                sorted(group_configs, key=lambda config: config.server_id)
+            )
+            for group_id, group_configs in by_group.items()
+        }
 
     @classmethod
     def from_config(
@@ -463,3 +472,7 @@ class RconConfigResolver:
 
     def get(self, group_id: str, server_id: int) -> RconServerConfig | None:
         return self._by_server.get((str(group_id).strip(), int(server_id)))
+
+    def for_group(self, group_id: str) -> tuple[RconServerConfig, ...]:
+        """返回一个 Q 群所有启用的 RCON 服务器，按服务器 ID 排序。"""
+        return self._by_group.get(str(group_id).strip(), ())

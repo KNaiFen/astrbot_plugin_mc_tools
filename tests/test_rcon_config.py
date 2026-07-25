@@ -148,6 +148,11 @@ class RconConfigTests(unittest.TestCase):
             "resolved",
         )
         self.assertIsNone(resolver.get("10000", 3))
+        self.assertEqual(
+            [config.server_id for config in resolver.for_group(" 10000 ")],
+            [1, 2, 14],
+        )
+        self.assertEqual(resolver.for_group("10001"), ())
 
     def test_disabled_server_in_group_can_be_incomplete(self):
         resolver = RconConfigResolver.from_config(

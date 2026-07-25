@@ -19,7 +19,7 @@
 
 ## 架构摘要
 
-- `main.py`：10 个命令、统一会话 scope、SQLite 生命周期、实时查询、分钟采样、玩家进出通报、RCON 路由和小时压缩调度。
+- `main.py`：11 个命令、统一会话 scope、SQLite 生命周期、实时查询、分钟采样、玩家进出通报、RCON 路由和小时压缩调度。
 - `script/database.py`：五表 schema v5、scope 配额、唯一地址、CRUD、趋势与失败区间事务、显示桶 MAX、分层压缩和旧 JSON 原子迁移。
 - `script/group_sharing.py`：解析 AstrBot 群额外功能配置，校验子群与通报目标，并将 scope 和主动消息路由限制在同一平台实例。
 - `script/player_notifications.py`：维护内存玩家基线，计算实名/匿名进出事件并生成最多 100 行的合并消息。
@@ -61,6 +61,7 @@
 - 共享子群的 `/mc`、`/mcdata`、`/mclist`、`/mcget` 读取主群 scope；`/mcadd`、`/mcdel`、`/mcup`、`/mccleanup` 在任何副作用前拒绝。
 - `/mcrun <服务器名称片段或 ID> "<命令>"` 仅 AstrBot 管理员群聊可用，按 ID、完整名称、忽略大小写完整名称和唯一连续片段匹配服务器；允许任意 Minecraft 命令，绑定子群固定使用同平台主群 scope 和 RCON 条目，私聊拒绝。
 - `/mcrun` 每次只尝试一次；成功响应标题固定为 `[ID]名称 命令执行结果：`，命令开始发送后断连或超时必须提示“结果不确定，命令可能已执行”；响应最多显示 3000 字符，不修改趋势、故障区间或通知基线。
+- `/mcrunlist` 仅 AstrBot 管理员群聊可用，按当前群或同平台主群列出启用 RCON 条目的 ID、名称、主机和端口；不解析或显示密码、环境变量名，不建立 RCON 连接，私聊拒绝。
 
 ## 后台契约
 

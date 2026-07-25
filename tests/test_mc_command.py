@@ -845,6 +845,111 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
             "list",
         )
 
+    async def test_mcrunlist_shows_enabled_targets_without_passwords(self):
+        self.plugin.database.get_all_servers.return_value = {
+            "3": {"id": 3, "name": "三号服", "host": "three.example.com"},
+            "9": {"id": 9, "name": "九号服", "host": "nine.example.com:25565"},
+            "14": {"id": 14, "name": "十四号服", "host": "fourteen.example.com"},
+        }
+        self.plugin._rcon_configs = MAIN.RconConfigResolver.from_config(
+            {
+                "rcon_server_configs": [
+                    {
+                        "enabled": True,
+                        "group_id": "10001",
+                        "servers": json.dumps(
+                            [
+                                {
+                                    "server_id": 14,
+                                    "rcon_host": "::1",
+                                    "rcon_port": 25576,
+                                    "rcon_password": "env:MC_RCON_14",
+                                },
+                                {
+                                    "server_id": 3,
+                                    "rcon_host": "127.0.0.1",
+                                    "rcon_port": 25575,
+                                    "rcon_password": "plain-secret",
+                                },
+                                {
+                                    "server_id": 9,
+                                    "rcon_host": "",
+                                    "rcon_port": 25577,
+                                    "rcon_password": "another-secret",
+                                },
+                                {
+                                    "server_id": 99,
+                                    "rcon_host": "stale.example.com",
+                                    "rcon_port": 25578,
+                                    "rcon_password": "stale-secret",
+                                },
+                            ]
+                        ),
+                    }
+                ]
+            },
+            self.plugin._group_sharing,
+        )
+
+        results = await collect_results(self.plugin.mcrunlist(self.event))
+
+        self.assertEqual(
+            results,
+            [
+                "Q 群 10001 的 RCON 服务器：\n"
+                "[3]三号服: 127.0.0.1:25575\n"
+                "[9]九号服: nine.example.com:25577（使用状态地址主机）\n"
+                "[14]十四号服: [::1]:25576\n"
+                "[99]（当前服务器配置不存在）: stale.example.com:25578"
+            ],
+        )
+        self.assertNotIn("plain-secret", results[0])
+        self.assertNotIn("MC_RCON_14", results[0])
+        self.assertNotIn("stale-secret", results[0])
+        self.plugin._rcon_executor.execute.assert_not_awaited()
+
+    async def test_mcrunlist_child_uses_main_group_and_private_is_rejected(self):
+        configure_group_sharing(self.plugin)
+        main_scope = "session:adapter-a:GroupMessage:10000"
+        self.plugin.database.get_all_servers.return_value = {
+            "3": {"id": 3, "name": "主服", "host": "main.example.com"}
+        }
+        self.plugin._rcon_configs = MAIN.RconConfigResolver.from_config(
+            {
+                "rcon_server_configs": [
+                    {
+                        "group_id": "10000",
+                        "server_id": 3,
+                        "rcon_host": "127.0.0.1",
+                        "rcon_port": 25575,
+                        "rcon_password": "secret",
+                    }
+                ]
+            },
+            self.plugin._group_sharing,
+        )
+        private = FakeEvent(
+            origin="adapter-a:FriendMessage:user-a",
+            group_id="",
+            session_id="user-a",
+        )
+
+        child_results = await collect_results(self.plugin.mcrunlist(self.event))
+        private_results = await collect_results(self.plugin.mcrunlist(private))
+
+        self.assertEqual(
+            child_results,
+            ["Q 群 10000 的 RCON 服务器：\n[3]主服: 127.0.0.1:25575"],
+        )
+        self.assertEqual(private_results, ["RCON 远程控制只能在群聊中使用"])
+        self.plugin.database.get_all_servers.assert_awaited_once_with(main_scope)
+
+    async def test_mcrunlist_reports_when_no_enabled_target_exists(self):
+        results = await collect_results(self.plugin.mcrunlist(self.event))
+
+        self.assertEqual(results, ["当前群尚未配置可用的 RCON 服务器"])
+        self.plugin.database.get_all_servers.assert_not_awaited()
+
     async def test_mcrun_child_uses_main_scope_and_main_binding(self):
         configure_group_sharing(self.plugin)
         main_scope = "session:adapter-a:GroupMessage:10000"
@@ -2237,6 +2342,7 @@ class AstrBotCommandContractTests(unittest.TestCase):
                 "/mcup",
                 "/mccleanup",
                 "/mcrun",
+                "/mcrunlist",
             }.issubset(command_tokens)
         )
         for expected in (
@@ -2252,6 +2358,8 @@ class AstrBotCommandContractTests(unittest.TestCase):
             "管理员远程控制命令（绑定子群可用）",
             "同一个 Q 群配置项可填写多台服务器",
             "/mcrun 服务器名称片段或 ID \"命令\"",
+            "/mcrunlist",
+            "不显示密码",
             "名称片段匹配多台时拒绝执行",
             "命令必须使用 ASCII 双引号完整包围",
             "包括 stop、op 在内的任意命令",
