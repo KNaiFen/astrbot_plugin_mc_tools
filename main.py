@@ -96,9 +96,10 @@ Minecraft 服务器查询帮助
 
 管理员远程控制命令（绑定子群可用）
 
-/mcrun 服务器ID "命令"
+/mcrun 服务器名称片段或 ID "命令"
   通过 WebUI 中对应的 RCON 配置执行 Minecraft 命令。
   同一个 Q 群配置项可填写多台服务器，每台连接参数相互独立。
+  名称片段匹配多台时拒绝执行，请改用完整名称或 ID。
   命令必须使用 ASCII 双引号完整包围，支持空格、\" 和 \\。
   允许执行包括 stop、op 在内的任意命令；RCON 本身不加密。
 
@@ -1003,17 +1004,26 @@ class MyPlugin(Star):
                 yield event.plain_result("无法确定当前群的 RCON 配置归属")
                 return
 
-            server = await self.database.get_server(
-                access.data_scope_id,
-                str(arguments.server_id),
-            )
-            if server is None:
+            servers = await self.database.get_all_servers(access.data_scope_id)
+            matches = find_server_matches(servers, arguments.server_identifier)
+            if not matches:
                 yield event.plain_result(
-                    f"当前群没有服务器 ID {arguments.server_id}"
+                    f"没有找到服务器 {arguments.server_identifier}"
                 )
                 return
-            binding = self._rcon_configs.get(owner_group_id, arguments.server_id)
-            server_label = f"[{arguments.server_id}]{server['name']}"
+            if len(matches) > 1:
+                yield event.plain_result(
+                    format_ambiguous_server_match(
+                        arguments.server_identifier,
+                        matches,
+                    )
+                )
+                return
+
+            server = matches[0]
+            server_id = int(server["id"])
+            binding = self._rcon_configs.get(owner_group_id, server_id)
+            server_label = f"[{server_id}]{server['name']}"
             if binding is None:
                 yield event.plain_result(
                     f"{server_label} 尚未配置 RCON，请在 WebUI 的“RCON 服务器配置”中"
@@ -1045,7 +1055,7 @@ class MyPlugin(Star):
                 group_id,
                 owner_group_id,
                 str(event.get_sender_id() or ""),
-                arguments.server_id,
+                server_id,
                 arguments.command.split(maxsplit=1)[0].lower(),
                 result.success,
                 result.error_stage or "none",

@@ -24,7 +24,7 @@
 | `script/mcrun_args.py` | `/mcrun` 原始消息、严格双引号、转义和命令载荷解析 |
 | `script/rcon_config.py` | 解析按群组织的 RCON 服务器 JSON、独立连接参数及旧单服配置迁移 |
 | `script/rcon_executor.py` | 与 AstrBot 和数据库解耦的一次性异步 RCON 执行服务 |
-| `script/server_match.py` | `/mc`、`/mcdata` 的 ID、完整名称和唯一名称片段匹配及歧义提示 |
+| `script/server_match.py` | `/mc`、`/mcdata`、`/mcrun` 的 ID、完整名称和唯一名称片段匹配及歧义提示 |
 | `script/trend_chart.py` | 像素查询间隔、显示桶 MAX、严格缺桶断线、`-1` 故障轨道、跨日线与紧凑 PNG 渲染 |
 | `script/get_server_info.py` | 轻量 `mcstatus` 查询、最终端点校验与按需 CSU 玩家列表 HTTP 请求 |
 | `script/server_address.py` | 域名/IP/端口规范化及非公网地址阻断 |
@@ -42,7 +42,7 @@
 | `/mc` | 可选名称片段或 ID | 所有人 | 全服文字摘要；唯一匹配单服时附玩家名称 |
 | `/mcadd` | 名称、地址、可选 `force` | 管理员 | 校验并添加服务器 |
 | `/mcget` | 完整名称或 ID | 管理员 | 返回服务器地址 |
-| `/mcrun` | 服务器 ID、双引号命令 | 管理员 | 通过当前群或其主群的 RCON 条目执行命令；绑定子群可用 |
+| `/mcrun` | 名称片段或 ID、双引号命令 | 管理员 | 唯一匹配后通过当前群或其主群对应服务器 ID 的 RCON 条目执行命令；绑定子群可用 |
 | `/mcdel` | 完整名称或 ID | 管理员 | 删除服务器并级联删除趋势，成功时返回名称与 ID |
 | `/mcup` | 完整名称或 ID、可选新名称、新地址 | 管理员 | 更新服务器配置 |
 | `/mclist` | 无 | 所有人 | 列出服务器 ID、名称和地址 |
@@ -55,7 +55,7 @@
 
 共享子群的 `/mc`、`/mcdata`、`/mclist`、`/mcget` 使用同一平台实例内主群的数据 scope；后者仍保留管理员权限。`/mcadd`、`/mcdel`、`/mcup`、`/mccleanup` 在子群中于任何解析、联网或数据库操作前拒绝。子群无参数 `/mc` 不触发主群清理。
 
-`/mcrun` 是远程执行而不是服务器配置写操作，因此主群、独立群和绑定子群均可使用，但始终要求 AstrBot `ADMIN` 权限。命令只接受数字 ID，Minecraft 命令必须完整包在 ASCII 双引号中；子群固定查找同平台主群的数据 scope 和 RCON 条目。
+`/mcrun` 是远程执行而不是服务器配置写操作，因此主群、独立群和绑定子群均可使用，但始终要求 AstrBot `ADMIN` 权限。服务器按 ID、完整名称、忽略大小写完整名称、唯一连续片段依次匹配；多结果会在读取 RCON 配置和建立网络连接前拒绝。Minecraft 命令必须完整包在 ASCII 双引号中；子群固定查找同平台主群的数据 scope 和 RCON 条目。
 
 ## 插件配置
 

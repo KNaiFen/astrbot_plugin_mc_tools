@@ -719,7 +719,7 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mcrun_executes_configured_server_in_independent_group(self):
         server = {"id": 3, "name": "三号服", "host": "play.example.com:25565"}
-        self.plugin.database.get_server.return_value = server
+        self.plugin.database.get_all_servers.return_value = {"3": server}
         self.plugin._rcon_configs = MAIN.RconConfigResolver.from_config(
             {
                 "rcon_server_configs": [
@@ -743,16 +743,68 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
         results = await collect_results(self.plugin.mcrun(event))
 
         self.assertEqual(results, ["[3]三号服 命令执行结果：\nDone"])
-        self.plugin.database.get_server.assert_awaited_once_with(TEST_SCOPE_ID, "3")
+        self.plugin.database.get_all_servers.assert_awaited_once_with(TEST_SCOPE_ID)
         self.plugin._rcon_executor.execute.assert_awaited_once_with(
             MAIN.RconTarget("127.0.0.1", 25575, "secret"),
             "say hello world",
         )
         self.plugin.database.record_poll_results.assert_not_awaited()
 
+    async def test_mcrun_resolves_unique_name_fragment_before_rcon(self):
+        server = {"id": 14, "name": "GTNH_2.9.0B1", "host": "gtnh.example.com"}
+        self.plugin.database.get_all_servers.return_value = {"14": server}
+        self.plugin._rcon_configs = MAIN.RconConfigResolver.from_config(
+            {
+                "rcon_server_configs": [
+                    {
+                        "enabled": True,
+                        "group_id": "10001",
+                        "server_id": 14,
+                        "rcon_host": "127.0.0.1",
+                        "rcon_port": 25575,
+                        "rcon_password": "secret",
+                    }
+                ]
+            },
+            self.plugin._group_sharing,
+        )
+        self.plugin._rcon_executor.execute.return_value = (
+            MAIN.RconExecutionResult.succeeded("Done")
+        )
+
+        results = await collect_results(
+            self.plugin.mcrun(FakeEvent(message_str='/mcrun gtnh_2.9 "list"'))
+        )
+
+        self.assertEqual(results, ["[14]GTNH_2.9.0B1 命令执行结果：\nDone"])
+        self.plugin.database.get_all_servers.assert_awaited_once_with(TEST_SCOPE_ID)
+        self.plugin._rcon_executor.execute.assert_awaited_once_with(
+            MAIN.RconTarget("127.0.0.1", 25575, "secret"),
+            "list",
+        )
+
+    async def test_mcrun_rejects_ambiguous_name_before_rcon(self):
+        self.plugin.database.get_all_servers.return_value = {
+            "14": {"id": 14, "name": "十四号服", "host": "one.example.com"},
+            "15": {"id": 15, "name": "十四测试服", "host": "two.example.com"},
+        }
+
+        results = await collect_results(
+            self.plugin.mcrun(FakeEvent(message_str='/mcrun 十四 "list"'))
+        )
+
+        self.assertEqual(
+            results,
+            [
+                "名称“十四”匹配到多个服务器，请使用完整名称或 ID：\n"
+                "[14]十四号服\n[15]十四测试服"
+            ],
+        )
+        self.plugin._rcon_executor.execute.assert_not_awaited()
+
     async def test_mcrun_selects_independent_connection_from_group_config(self):
         server = {"id": 14, "name": "十四号服", "host": "play.example.com:25565"}
-        self.plugin.database.get_server.return_value = server
+        self.plugin.database.get_all_servers.return_value = {"14": server}
         self.plugin._rcon_configs = MAIN.RconConfigResolver.from_config(
             {
                 "rcon_server_configs": [
@@ -797,7 +849,7 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
         configure_group_sharing(self.plugin)
         main_scope = "session:adapter-a:GroupMessage:10000"
         server = {"id": 3, "name": "主服", "host": "main.example.com:25565"}
-        self.plugin.database.get_server.return_value = server
+        self.plugin.database.get_all_servers.return_value = {"3": server}
         self.plugin._rcon_configs = MAIN.RconConfigResolver.from_config(
             {
                 "rcon_server_configs": [
@@ -822,7 +874,7 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
             results = await collect_results(self.plugin.mcrun(event))
 
         self.assertEqual(results, ["[3]主服: 命令已发送，服务器未返回文本"])
-        self.plugin.database.get_server.assert_awaited_once_with(main_scope, "3")
+        self.plugin.database.get_all_servers.assert_awaited_once_with(main_scope)
         self.plugin._rcon_executor.execute.assert_awaited_once_with(
             MAIN.RconTarget("main.example.com", 25576, "resolved"),
             "stop",
@@ -842,16 +894,16 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("双引号", invalid_results[0])
         self.assertEqual(private_results, ["RCON 远程控制只能在群聊中使用"])
-        self.plugin.database.get_server.assert_not_awaited()
+        self.plugin.database.get_all_servers.assert_not_awaited()
         self.plugin._rcon_executor.execute.assert_not_awaited()
 
     async def test_mcrun_reports_missing_server_config_and_environment(self):
         event = FakeEvent(message_str='/mcrun 3 "stop"')
         missing_server = await collect_results(self.plugin.mcrun(event))
-        self.assertEqual(missing_server, ["当前群没有服务器 ID 3"])
+        self.assertEqual(missing_server, ["没有找到服务器 3"])
 
         server = {"id": 3, "name": "三号服", "host": "play.example.com"}
-        self.plugin.database.get_server.return_value = server
+        self.plugin.database.get_all_servers.return_value = {"3": server}
         missing_config = await collect_results(self.plugin.mcrun(event))
         self.assertIn("尚未配置 RCON", missing_config[0])
 
@@ -876,7 +928,7 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mcrun_uncertain_failure_and_response_limit_are_explicit(self):
         server = {"id": 3, "name": "三号服", "host": "play.example.com"}
-        self.plugin.database.get_server.return_value = server
+        self.plugin.database.get_all_servers.return_value = {"3": server}
         self.plugin._rcon_configs = MAIN.RconConfigResolver.from_config(
             {
                 "rcon_server_configs": [
@@ -2199,6 +2251,8 @@ class AstrBotCommandContractTests(unittest.TestCase):
             "人数不变的玩家替换无法检测",
             "管理员远程控制命令（绑定子群可用）",
             "同一个 Q 群配置项可填写多台服务器",
+            "/mcrun 服务器名称片段或 ID \"命令\"",
+            "名称片段匹配多台时拒绝执行",
             "命令必须使用 ASCII 双引号完整包围",
             "包括 stop、op 在内的任意命令",
         ):

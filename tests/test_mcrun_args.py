@@ -5,8 +5,19 @@ from script.rcon_executor import MAX_RCON_COMMAND_BYTES
 
 
 class McrunArgumentTests(unittest.TestCase):
-    def test_basic_spaces_chinese_and_optional_slash(self):
-        self.assertEqual(parse_mcrun_message('/mcrun 3 "stop"').server_id, 3)
+    def test_basic_identifier_spaces_chinese_and_optional_slash(self):
+        self.assertEqual(
+            parse_mcrun_message('/mcrun 3 "stop"').server_identifier,
+            "3",
+        )
+        self.assertEqual(
+            parse_mcrun_message('/mcrun 十四 "list"').server_identifier,
+            "十四",
+        )
+        self.assertEqual(
+            parse_mcrun_message('/mcrun GTNH 2.9.0B1 "list"').server_identifier,
+            "GTNH 2.9.0B1",
+        )
         self.assertEqual(
             parse_mcrun_message('mcrun 14 "say 维护将在十分钟后开始"').command,
             "say 维护将在十分钟后开始",
@@ -42,9 +53,8 @@ class McrunArgumentTests(unittest.TestCase):
 
     def test_invalid_syntax_is_rejected(self):
         invalid = (
-            ("/mcrun", "正整数"),
-            ('/mcrun name "stop"', "正整数"),
-            ('/mcrun 0 "stop"', "正整数"),
+            ("/mcrun", "服务器名称或 ID"),
+            ('/mcrun 3"stop"', "空格"),
             ("/mcrun 3 stop", "双引号"),
             ("/mcrun 3 'stop'", "双引号"),
             ('/mcrun 3 ""', "不能为空"),

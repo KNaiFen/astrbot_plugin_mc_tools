@@ -78,10 +78,10 @@ RCON 条目和密码不写 SQLite，schema 保持 `5`。服务器 ID 是否存�
 `script/mcrun_args.py` 从 `event.get_message_str()` 解析完整原始消息。语法固定为：
 
 ```text
-/mcrun <正整数服务器ID> "<Minecraft 命令>"
+/mcrun <服务器名称片段或 ID> "<Minecraft 命令>"
 ```
 
-只解释 `\"` 和 `\\`，保留其他反斜杠；可移除命令开头的一个 `/`。解析器拒绝引号外尾随内容、换行、NUL、控制字符、空命令和超长载荷。
+服务器标识可以包含空格，并在命令开始的 ASCII 双引号前结束。命令层按 ID、完整名称、忽略大小写完整名称、唯一连续片段依次解析该标识；多结果在读取 RCON 配置和联网前拒绝。只解释 `\"` 和 `\\`，保留其他反斜杠；可移除命令开头的一个 `/`。解析器拒绝引号外尾随内容、换行、NUL、控制字符、空命令和超长载荷。
 
 AstrBot 4.26.7 核心命令解析器内部存在用于吞并剩余文本的 `GreedyStr`，但它没有从公共 `astrbot.api.event.filter` 导出。本项目不引入 `astrbot.core.*` 内部依赖，因此处理器保持无命令参数签名，并自行解析原始消息。冻结命令契约测试确保 `/mcrun` 仍由 `@filter.command` 和 `@filter.permission_type(ADMIN)` 注册。
 

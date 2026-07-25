@@ -8,7 +8,7 @@ from .rcon_executor import RconCommandError, validate_rcon_command
 
 
 _COMMAND_PREFIX = re.compile(r"^/?mcrun(?:\s+|$)")
-_SERVER_ID = re.compile(r"([0-9]+)(?:\s+|$)")
+_COMMAND_QUOTE = re.compile(r"\s+(?=\")")
 
 
 class McrunParseError(ValueError):
@@ -17,7 +17,7 @@ class McrunParseError(ValueError):
 
 @dataclass(frozen=True)
 class McrunArguments:
-    server_id: int
+    server_identifier: str
     command: str
 
 
@@ -32,16 +32,18 @@ def parse_mcrun_message(message: str) -> McrunArguments:
     raw = message.strip()
     prefix = _COMMAND_PREFIX.match(raw)
     if prefix is None:
-        raise McrunParseError("用法：/mcrun <服务器ID> \"<命令>\"")
+        raise McrunParseError("用法：/mcrun <服务器名称片段或 ID> \"<命令>\"")
     remainder = raw[prefix.end() :]
-    server_match = _SERVER_ID.match(remainder)
-    if server_match is None:
-        raise McrunParseError("服务器 ID 必须是正整数")
-    server_id = int(server_match.group(1))
-    if server_id <= 0:
-        raise McrunParseError("服务器 ID 必须是正整数")
+    command_quote = _COMMAND_QUOTE.search(remainder)
+    if command_quote is None:
+        raise McrunParseError(
+            "服务器名称或 ID 后必须以空格和 ASCII 双引号包围 Minecraft 命令"
+        )
+    server_identifier = remainder[: command_quote.start()].strip()
+    if not server_identifier:
+        raise McrunParseError("服务器名称或 ID 不能为空")
 
-    quoted = remainder[server_match.end() :].lstrip()
+    quoted = remainder[command_quote.end() :]
     if not quoted.startswith('"'):
         raise McrunParseError("Minecraft 命令必须使用 ASCII 双引号完整包围")
 
@@ -76,4 +78,7 @@ def parse_mcrun_message(message: str) -> McrunArguments:
         command = validate_rcon_command(command)
     except RconCommandError as exc:
         raise McrunParseError(str(exc)) from exc
-    return McrunArguments(server_id=server_id, command=command)
+    return McrunArguments(
+        server_identifier=server_identifier,
+        command=command,
+    )
