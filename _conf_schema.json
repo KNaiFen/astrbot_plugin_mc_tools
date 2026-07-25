@@ -53,34 +53,49 @@
   "rcon_server_configs": {
     "type": "template_list",
     "description": "RCON 服务器配置",
-    "hint": "每项对应一个 Q 群，可在同一项内配置多台不同地址、端口和密码的服务器。RCON 不加密，建议仅通过本机、局域网或 VPN 连接。",
+    "hint": "每张卡只配置一台 Minecraft 服务器，可为同一 Q 群新增多张卡。RCON 不加密，建议仅通过本机、局域网或 VPN 连接。",
     "default": [],
     "templates": {
       "rcon_server": {
-        "name": "Q 群 RCON 配置",
-        "hint": "Q 群号应填写服务器配置的拥有群；绑定子群请填写其主群号。一项可以管理该群的多台服务器。",
-        "display_item": "group_id",
+        "name": "单台服务器 RCON",
+        "hint": "一张卡绑定一个服务器 ID。需要配置更多服务器时，请继续新增卡片；同一 Q 群可使用不同主机、端口和密码。",
+        "display_item": "server_id",
         "hide_hint_in_list": true,
         "items": {
           "enabled": {
             "type": "bool",
-            "description": "启用此群的 RCON 配置",
+            "description": "启用此服务器的 RCON",
             "default": true
           },
           "group_id": {
             "type": "string",
             "description": "Q 群号",
-            "hint": "填写拥有这些服务器配置的主群或独立群，不能填写绑定子群。",
+            "hint": "填写拥有此服务器配置的主群或独立群，不能填写绑定子群。",
             "default": ""
           },
-          "servers": {
-            "type": "text",
-            "description": "服务器连接列表（JSON）",
-            "hint": "填写 JSON 数组，每个对象对应一台服务器，各自包含 server_id、rcon_host、rcon_port、rcon_password，可选 enabled；最多 50 台。示例见 README。",
-            "obvious_hint": true,
-            "editor_mode": true,
-            "editor_language": "json",
-            "default": "[]"
+          "server_id": {
+            "type": "string",
+            "description": "Minecraft 服务器 ID",
+            "hint": "填写 /mclist 显示的正整数 ID；同一 Q 群内不能重复。",
+            "default": ""
+          },
+          "rcon_host": {
+            "type": "string",
+            "description": "RCON 主机",
+            "hint": "可留空以使用该服务器状态地址中的主机；可填写域名、IPv4 或 IPv6，端口请单独填写。",
+            "default": ""
+          },
+          "rcon_port": {
+            "type": "int",
+            "description": "RCON 端口",
+            "hint": "默认 25575，范围为 1 至 65535。",
+            "default": 25575
+          },
+          "rcon_password": {
+            "type": "string",
+            "description": "RCON 密码或环境变量",
+            "hint": "填写密码，或填写 env:环境变量名；直接填写会以明文保存到 AstrBot 配置中。",
+            "default": ""
           }
         }
       }

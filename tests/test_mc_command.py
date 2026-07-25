@@ -2078,7 +2078,7 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(plugin._trend_task)
         self.assertIsNone(plugin._database)
 
-    async def test_initialize_persists_legacy_rcon_grouping_once(self):
+    async def test_initialize_persists_grouped_rcon_as_server_cards_once(self):
         class SaveableConfig(dict):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
@@ -2087,18 +2087,24 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         config = SaveableConfig(
             rcon_server_configs=[
                 {
+                    "enabled": True,
                     "group_id": "10001",
-                    "server_id": 1,
-                    "rcon_host": "127.0.0.1",
-                    "rcon_port": 25571,
-                    "rcon_password": "one",
-                },
-                {
-                    "group_id": "10001",
-                    "server_id": 14,
-                    "rcon_host": "192.168.1.14",
-                    "rcon_port": 25574,
-                    "rcon_password": "fourteen",
+                    "servers": json.dumps(
+                        [
+                            {
+                                "server_id": 1,
+                                "rcon_host": "127.0.0.1",
+                                "rcon_port": 25571,
+                                "rcon_password": "one",
+                            },
+                            {
+                                "server_id": 14,
+                                "rcon_host": "192.168.1.14",
+                                "rcon_port": 25574,
+                                "rcon_password": "fourteen",
+                            },
+                        ]
+                    ),
                 },
             ]
         )
@@ -2128,6 +2134,8 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(plugin._rcon_config_migrated)
         self.assertEqual(plugin._rcon_configs.get("10001", 1).port, 25571)
         self.assertEqual(plugin._rcon_configs.get("10001", 14).port, 25574)
+        self.assertEqual(len(config["rcon_server_configs"]), 2)
+        self.assertTrue(all("servers" not in item for item in config["rcon_server_configs"]))
 
     async def test_initialize_keeps_runtime_migration_when_save_is_superseded(self):
         class SaveableConfig(dict):
@@ -2138,11 +2146,18 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         config = SaveableConfig(
             rcon_server_configs=[
                 {
+                    "enabled": True,
                     "group_id": "10001",
-                    "server_id": 14,
-                    "rcon_host": "192.168.1.14",
-                    "rcon_port": 25574,
-                    "rcon_password": "fourteen",
+                    "servers": json.dumps(
+                        [
+                            {
+                                "server_id": 14,
+                                "rcon_host": "192.168.1.14",
+                                "rcon_port": 25574,
+                                "rcon_password": "fourteen",
+                            }
+                        ]
+                    ),
                 }
             ]
         )
@@ -2176,11 +2191,18 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         config = SaveableConfig(
             rcon_server_configs=[
                 {
+                    "enabled": True,
                     "group_id": "10001",
-                    "server_id": 14,
-                    "rcon_host": "192.168.1.14",
-                    "rcon_port": 25574,
-                    "rcon_password": "fourteen",
+                    "servers": json.dumps(
+                        [
+                            {
+                                "server_id": 14,
+                                "rcon_host": "192.168.1.14",
+                                "rcon_port": 25574,
+                                "rcon_password": "fourteen",
+                            }
+                        ]
+                    ),
                 }
             ]
         )
@@ -2203,7 +2225,7 @@ class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         config.save_config_async.assert_awaited_once_with()
         self.assertTrue(plugin._rcon_config_migrated)
         self.assertEqual(plugin._rcon_configs.get("10001", 14).port, 25574)
-        self.assertTrue(any("保存 RCON 多服务器配置迁移失败" in message for message in logs.output))
+        self.assertTrue(any("保存 RCON 单服务器表单迁移失败" in message for message in logs.output))
 
     async def test_concurrent_initialize_creates_only_one_database_and_task(self):
         database = make_database_mock()
@@ -2356,7 +2378,7 @@ class AstrBotCommandContractTests(unittest.TestCase):
             "通报群可以是当前 Q 群或其绑定子群",
             "人数不变的玩家替换无法检测",
             "管理员远程控制命令（绑定子群可用）",
-            "同一个 Q 群配置项可填写多台服务器",
+            "每张 RCON 配置卡只对应一台服务器",
             "/mcrun 服务器名称片段或 ID \"命令\"",
             "/mcrunlist",
             "不显示密码",
@@ -2391,7 +2413,7 @@ class AstrBotCommandContractTests(unittest.TestCase):
 
         self.assertEqual(plugin._group_sharing.main_group_for("101"), "100")
 
-    def test_invalid_legacy_rcon_migration_restores_original_config(self):
+    def test_invalid_rcon_configuration_keeps_original_entries(self):
         entries = [
             {
                 "group_id": "100",

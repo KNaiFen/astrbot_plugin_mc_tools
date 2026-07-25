@@ -35,7 +35,7 @@ from .script.rcon_config import (
     RconConfigError,
     RconConfigResolver,
     RconPasswordError,
-    migrate_legacy_rcon_config,
+    migrate_rcon_config_to_server_entries,
     rcon_host_from_server_address,
 )
 from .script.rcon_executor import (
@@ -99,7 +99,8 @@ Minecraft 服务器查询帮助
 
 /mcrun 服务器名称片段或 ID "命令"
   通过 WebUI 中对应的 RCON 配置执行 Minecraft 命令。
-  同一个 Q 群配置项可填写多台服务器，每台连接参数相互独立。
+  每张 RCON 配置卡只对应一台服务器；同一个 Q 群可新增多张卡，
+  每台服务器的主机、端口和密码相互独立。
   名称片段匹配多台时拒绝执行，请改用完整名称或 ID。
   命令必须使用 ASCII 双引号完整包围，支持空格、\" 和 \\。
   允许执行包括 stop、op 在内的任意命令；RCON 本身不加密。
@@ -145,7 +146,7 @@ class MyPlugin(Star):
         original_rcon_configs = (
             config.get("rcon_server_configs") if config is not None else None
         )
-        rcon_config_migrated = migrate_legacy_rcon_config(config)
+        rcon_config_migrated = migrate_rcon_config_to_server_entries(config)
         try:
             self._rcon_configs = RconConfigResolver.from_config(
                 config,
@@ -188,21 +189,21 @@ class MyPlugin(Star):
                     elif callable(save_config):
                         await asyncio.to_thread(save_config)
                 except Exception as exc:
-                    logger.warning("保存 RCON 多服务器配置迁移失败: %s", exc)
+                    logger.warning("保存 RCON 单服务器表单迁移失败: %s", exc)
                 else:
                     if not save_available:
                         self._rcon_config_migrated = False
                         logger.warning(
-                            "当前配置对象不支持保存，RCON 多服务器迁移仅在内存生效"
+                            "当前配置对象不支持保存，RCON 单服务器表单迁移仅在内存生效"
                         )
                     elif migration_saved:
                         self._rcon_config_migrated = False
                         logger.info(
-                            "已将旧版 RCON 单服条目合并为按群多服务器配置"
+                            "已将旧版 RCON 服务器 JSON 列表转换为单服务器表单"
                         )
                     else:
                         self._rcon_config_migrated = False
-                        logger.warning("RCON 多服务器配置迁移保存被更新版本取代")
+                        logger.warning("RCON 单服务器表单迁移保存被更新版本取代")
 
             data_dir = StarTools.get_data_dir(PLUGIN_DATA_NAME)
             try:
@@ -1032,7 +1033,7 @@ class MyPlugin(Star):
             if binding is None:
                 yield event.plain_result(
                     f"{server_label} 尚未配置 RCON，请在 WebUI 的“RCON 服务器配置”中"
-                    f"将该服务器加入 Q 群 {owner_group_id} 的服务器连接列表"
+                    f"为 Q 群 {owner_group_id} 的该服务器新增一张配置卡"
                 )
                 return
 

@@ -15,17 +15,29 @@ DEFAULT_RCON_PORT = 25575
 MAX_RCON_HOST_LENGTH = 253
 MAX_RCON_PASSWORD_LENGTH = 1024
 MAX_RCON_SERVERS_PER_GROUP = 50
-MAX_RCON_SERVERS_JSON_LENGTH = 65536
+MAX_LEGACY_RCON_SERVERS_JSON_LENGTH = 65536
 _DOMAIN_LABEL = re.compile(
     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",
     re.IGNORECASE,
 )
 _ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _BRACKETED_SERVER_ADDRESS = re.compile(r"\[([^\]]+)](?::[0-9]+)?")
-_LEGACY_CONNECTION_FIELDS = frozenset(
+_FLAT_CONNECTION_FIELDS = frozenset(
     {"server_id", "rcon_host", "rcon_port", "rcon_password"}
 )
-_SERVER_CONFIG_FIELDS = frozenset(
+_FLAT_ENTRY_FIELDS = frozenset(
+    {
+        "__template_key",
+        "enabled",
+        "group_id",
+        "server_id",
+        "rcon_host",
+        "rcon_port",
+        "rcon_password",
+    }
+)
+_GROUPED_ENTRY_FIELDS = frozenset({"__template_key", "enabled", "group_id", "servers"})
+_GROUPED_SERVER_FIELDS = frozenset(
     {"enabled", "server_id", "rcon_host", "rcon_port", "rcon_password"}
 )
 
@@ -180,92 +192,6 @@ def _normalize_password_source(value: Any, *, field: str) -> str:
     return value
 
 
-def _is_legacy_entry(entry: Mapping[str, Any]) -> bool:
-    servers = entry.get("servers")
-    servers_are_empty = not servers or (
-        isinstance(servers, str) and servers.strip() == "[]"
-    )
-    return bool(_LEGACY_CONNECTION_FIELDS.intersection(entry)) and servers_are_empty
-
-
-def migrate_legacy_rcon_config(config: MutableMapping[str, Any] | None) -> bool:
-    """把 v2.8 的同群单服条目合并为按群服务器记录列表。"""
-    if config is None:
-        return False
-    raw_entries = config.get("rcon_server_configs")
-    if not isinstance(raw_entries, list):
-        return False
-
-    legacy_groups: dict[str, list[tuple[int, Mapping[str, Any], str]]] = {}
-    grouped_group_ids = {
-        str(entry.get("group_id", "")).strip()
-        for entry in raw_entries
-        if isinstance(entry, Mapping)
-        and not _is_legacy_entry(entry)
-        and entry.get("servers")
-        and str(entry.get("group_id", "")).strip()
-    }
-    for index, entry in enumerate(raw_entries):
-        if not isinstance(entry, Mapping) or not _is_legacy_entry(entry):
-            continue
-        enabled = entry.get("enabled", True)
-        group_id = entry.get("group_id")
-        try:
-            normalized_group = _normalize_group_id(
-                group_id,
-                field=f"rcon_server_configs[{index + 1}].group_id",
-            )
-            normalized_server = _normalize_server_id(
-                entry.get("server_id"),
-                field=f"rcon_server_configs[{index + 1}].server_id",
-            )
-        except RconConfigError:
-            continue
-        if not isinstance(enabled, bool) or normalized_group in grouped_group_ids:
-            continue
-        legacy_groups.setdefault(normalized_group, []).append(
-            (index, entry, str(normalized_server))
-        )
-
-    migratable: dict[int, dict[str, Any]] = {}
-    skipped_indices: set[int] = set()
-    for group_id, group_entries in legacy_groups.items():
-        server_ids = [server_id for _, _, server_id in group_entries]
-        if len(server_ids) != len(set(server_ids)):
-            continue
-        servers: list[dict[str, Any]] = []
-        for _, entry, server_id in group_entries:
-            servers.append(
-                {
-                    "enabled": entry.get("enabled", True),
-                    "server_id": int(server_id),
-                    "rcon_host": entry.get("rcon_host", ""),
-                    "rcon_port": entry.get("rcon_port", DEFAULT_RCON_PORT),
-                    "rcon_password": entry.get("rcon_password", ""),
-                }
-            )
-        first_index = group_entries[0][0]
-        migratable[first_index] = {
-            "__template_key": "rcon_server",
-            "enabled": any(entry.get("enabled", True) for _, entry, _ in group_entries),
-            "group_id": group_id,
-            "servers": json.dumps(servers, ensure_ascii=False, indent=2),
-        }
-        skipped_indices.update(index for index, _, _ in group_entries[1:])
-
-    if not migratable:
-        return False
-    migrated_entries: list[Any] = []
-    for index, entry in enumerate(raw_entries):
-        replacement = migratable.get(index)
-        if replacement is not None:
-            migrated_entries.append(replacement)
-        elif index not in skipped_indices:
-            migrated_entries.append(entry)
-    config["rcon_server_configs"] = migrated_entries
-    return True
-
-
 def _parse_server_config(
     *,
     raw_config: Mapping[str, Any],
@@ -291,15 +217,19 @@ def _parse_server_config(
     )
 
 
-def _decode_server_records(value: Any, *, field: str) -> list[Mapping[str, Any]]:
+def _decode_grouped_server_records(
+    value: Any,
+    *,
+    field: str,
+) -> list[Mapping[str, Any]]:
     if not isinstance(value, str):
         raise RconConfigError(f"{field} 必须是 JSON 数组文本")
     raw = value.strip()
     if not raw:
         raise RconConfigError(f"{field} 不能为空")
-    if len(raw) > MAX_RCON_SERVERS_JSON_LENGTH:
+    if len(raw) > MAX_LEGACY_RCON_SERVERS_JSON_LENGTH:
         raise RconConfigError(
-            f"{field} 不能超过 {MAX_RCON_SERVERS_JSON_LENGTH} 个字符"
+            f"{field} 不能超过 {MAX_LEGACY_RCON_SERVERS_JSON_LENGTH} 个字符"
         )
 
     def object_without_duplicate_keys(
@@ -341,6 +271,151 @@ def _decode_server_records(value: Any, *, field: str) -> list[Mapping[str, Any]]
     return records
 
 
+def _has_flat_connection_fields(entry: Mapping[str, Any]) -> bool:
+    return bool(_FLAT_CONNECTION_FIELDS.intersection(entry))
+
+
+def _server_id_for_form(value: Any) -> Any:
+    """把旧版整数 ID 转为新版字符串表单字段。"""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return value
+
+
+def _is_empty_legacy_servers_placeholder(value: Any) -> bool:
+    return value is None or value == [] or (
+        isinstance(value, str) and value.strip() in {"", "[]"}
+    )
+
+
+def _flatten_grouped_entry(
+    raw_entry: Mapping[str, Any],
+    *,
+    entry_path: str,
+) -> list[dict[str, Any]]:
+    """展开 v2.9 按群 JSON 条目，保留每台服务器自己的连接参数。"""
+    outer_enabled = raw_entry.get("enabled", True)
+    if not isinstance(outer_enabled, bool):
+        raise RconConfigError(f"{entry_path}.enabled 必须是布尔值")
+
+    unknown_outer_fields = set(raw_entry) - _GROUPED_ENTRY_FIELDS
+    if outer_enabled and unknown_outer_fields:
+        names = "、".join(sorted(str(name) for name in unknown_outer_fields))
+        raise RconConfigError(f"{entry_path} 包含未知字段：{names}")
+
+    raw_group_id = raw_entry.get("group_id")
+    if outer_enabled:
+        group_id = _normalize_group_id(
+            raw_group_id,
+            field=f"{entry_path}.group_id",
+        )
+    else:
+        group_id = raw_group_id.strip() if isinstance(raw_group_id, str) else ""
+    raw_servers = raw_entry.get("servers")
+    if not outer_enabled and _is_empty_legacy_servers_placeholder(raw_servers):
+        return [
+            {
+                "__template_key": "rcon_server",
+                "enabled": False,
+                "group_id": group_id,
+                "server_id": "",
+                "rcon_host": "",
+                "rcon_port": DEFAULT_RCON_PORT,
+                "rcon_password": "",
+            }
+        ]
+    records = _decode_grouped_server_records(
+        raw_servers,
+        field=f"{entry_path}.servers",
+    )
+    flattened: list[dict[str, Any]] = []
+    for server_index, raw_server in enumerate(records, start=1):
+        server_path = f"{entry_path}.servers 第 {server_index} 项"
+        server_enabled = raw_server.get("enabled", True)
+        if not isinstance(server_enabled, bool):
+            if outer_enabled:
+                raise RconConfigError(f"{server_path}.enabled 必须是布尔值")
+            server_enabled = False
+        if outer_enabled and server_enabled:
+            unknown_fields = set(raw_server) - _GROUPED_SERVER_FIELDS
+            if unknown_fields:
+                names = "、".join(sorted(str(name) for name in unknown_fields))
+                raise RconConfigError(f"{server_path} 包含未知字段：{names}")
+        flattened.append(
+            {
+                "__template_key": "rcon_server",
+                "enabled": outer_enabled and server_enabled,
+                "group_id": group_id,
+                "server_id": _server_id_for_form(raw_server.get("server_id", "")),
+                "rcon_host": raw_server.get("rcon_host", ""),
+                "rcon_port": raw_server.get("rcon_port", DEFAULT_RCON_PORT),
+                "rcon_password": raw_server.get("rcon_password", ""),
+            }
+        )
+    return flattened
+
+
+def _flatten_rcon_entries(raw_entries: list[Any]) -> tuple[list[Any], bool]:
+    """返回平铺 RCON 条目，且不就地修改原始配置列表。"""
+    flattened_entries: list[Any] = []
+    changed = False
+    for index, raw_entry in enumerate(raw_entries, start=1):
+        entry_path = f"rcon_server_configs[{index}]"
+        if not isinstance(raw_entry, Mapping):
+            flattened_entries.append(raw_entry)
+            continue
+
+        has_flat_fields = _has_flat_connection_fields(raw_entry)
+        has_servers = "servers" in raw_entry
+        if has_flat_fields and has_servers:
+            servers = raw_entry.get("servers")
+            if not _is_empty_legacy_servers_placeholder(servers):
+                raise RconConfigError(
+                    f"{entry_path} 不能同时包含单服务器字段和 servers JSON"
+                )
+            flattened_entry = dict(raw_entry)
+            flattened_entry.pop("servers", None)
+            server_id = _server_id_for_form(flattened_entry.get("server_id"))
+            if server_id != flattened_entry.get("server_id"):
+                flattened_entry["server_id"] = server_id
+            flattened_entries.append(flattened_entry)
+            changed = True
+            continue
+        if has_flat_fields:
+            server_id = _server_id_for_form(raw_entry.get("server_id"))
+            if server_id == raw_entry.get("server_id"):
+                flattened_entries.append(raw_entry)
+            else:
+                flattened_entry = dict(raw_entry)
+                flattened_entry["server_id"] = server_id
+                flattened_entries.append(flattened_entry)
+                changed = True
+            continue
+        if has_servers:
+            flattened_entries.extend(
+                _flatten_grouped_entry(raw_entry, entry_path=entry_path)
+            )
+            changed = True
+            continue
+        flattened_entries.append(raw_entry)
+    return flattened_entries, changed
+
+
+def migrate_rcon_config_to_server_entries(
+    config: MutableMapping[str, Any] | None,
+) -> bool:
+    """将旧版按群 JSON RCON 配置原子展开为每服务器一项。"""
+    if config is None:
+        return False
+    raw_entries = config.get("rcon_server_configs")
+    if not isinstance(raw_entries, list):
+        return False
+    flattened_entries, changed = _flatten_rcon_entries(raw_entries)
+    if changed:
+        config["rcon_server_configs"] = flattened_entries
+    return changed
+
+
 class RconConfigResolver:
     """解析 WebUI RCON 条目，并按配置所有群和服务器 ID 定位。"""
 
@@ -370,12 +445,12 @@ class RconConfigResolver:
         raw_configs = config.get("rcon_server_configs", [])
         if not isinstance(raw_configs, list):
             raise RconConfigError("rcon_server_configs 必须是列表")
+        raw_entries, _ = _flatten_rcon_entries(raw_configs)
 
         parsed: list[RconServerConfig] = []
         seen: set[tuple[str, int]] = set()
-        grouped_groups: set[str] = set()
-        legacy_groups: set[str] = set()
-        for index, raw_entry in enumerate(raw_configs, start=1):
+        group_counts: dict[str, int] = {}
+        for index, raw_entry in enumerate(raw_entries, start=1):
             entry_path = f"rcon_server_configs[{index}]"
             if not isinstance(raw_entry, Mapping):
                 raise RconConfigError(f"{entry_path} 必须是对象")
@@ -395,79 +470,33 @@ class RconConfigResolver:
                     f"{entry_path}.group_id 是主群 {owner} 的绑定子群，"
                     "请改为填写主群号"
                 )
-            raw_servers = raw_entry.get("servers")
-            if raw_servers:
-                if group_id in grouped_groups or group_id in legacy_groups:
-                    raise RconConfigError(
-                        f"Q 群 {group_id} 的 RCON 群配置重复，"
-                        "请合并到同一个服务器 JSON 数组"
-                    )
-                grouped_groups.add(group_id)
-                server_configs: list[RconServerConfig] = []
-                for server_index, raw_server in enumerate(
-                    _decode_server_records(
-                        raw_servers,
-                        field=f"{entry_path}.servers",
-                    ),
-                    start=1,
-                ):
-                    server_path = f"{entry_path}.servers 第 {server_index} 项"
-                    server_enabled = raw_server.get("enabled", True)
-                    if not isinstance(server_enabled, bool):
-                        raise RconConfigError(f"{server_path}.enabled 必须是布尔值")
-                    if not server_enabled:
-                        continue
-                    unknown_fields = set(raw_server) - _SERVER_CONFIG_FIELDS
-                    if unknown_fields:
-                        names = "、".join(sorted(str(name) for name in unknown_fields))
-                        raise RconConfigError(
-                            f"{server_path} 包含未知字段：{names}"
-                        )
-                    server_id = _normalize_server_id(
-                        raw_server.get("server_id"),
-                        field=f"{server_path}.server_id",
-                    )
-                    server_configs.append(
-                        _parse_server_config(
-                            raw_config=raw_server,
-                            field=server_path,
-                            group_id=group_id,
-                            server_id=server_id,
-                        )
-                    )
-            elif _is_legacy_entry(raw_entry):
-                if group_id in grouped_groups:
-                    raise RconConfigError(
-                        f"Q 群 {group_id} 同时存在新旧 RCON 配置，"
-                        "请合并到同一个服务器 JSON 数组"
-                    )
-                legacy_groups.add(group_id)
-                server_id = _normalize_server_id(
-                    raw_entry.get("server_id"),
-                    field=f"{entry_path}.server_id",
+            unknown_fields = set(raw_entry) - _FLAT_ENTRY_FIELDS
+            if unknown_fields:
+                names = "、".join(sorted(str(name) for name in unknown_fields))
+                raise RconConfigError(f"{entry_path} 包含未知字段：{names}")
+            server_id = _normalize_server_id(
+                raw_entry.get("server_id"),
+                field=f"{entry_path}.server_id",
+            )
+            key = (group_id, server_id)
+            if key in seen:
+                raise RconConfigError(
+                    f"Q 群 {group_id} 的服务器 ID {server_id} 被重复配置"
                 )
-                server_configs = [
-                    _parse_server_config(
-                        raw_config=raw_entry,
-                        field=entry_path,
-                        group_id=group_id,
-                        server_id=server_id,
-                    )
-                ]
-            else:
-                if raw_servers is not None and not isinstance(raw_servers, str):
-                    raise RconConfigError(f"{entry_path}.servers 必须是 JSON 数组文本")
-                raise RconConfigError(f"{entry_path}.servers 至少需要一台服务器")
-
-            for server_config in server_configs:
-                server_id = server_config.server_id
-                key = (group_id, server_id)
-                if key in seen:
-                    raise RconConfigError(
-                        f"Q 群 {group_id} 的服务器 ID {server_id} 被重复配置"
-                    )
-                seen.add(key)
-                parsed.append(server_config)
+            group_counts[group_id] = group_counts.get(group_id, 0) + 1
+            if group_counts[group_id] > MAX_RCON_SERVERS_PER_GROUP:
+                raise RconConfigError(
+                    f"Q 群 {group_id} 最多配置 {MAX_RCON_SERVERS_PER_GROUP} 台服务器"
+                )
+            seen.add(key)
+            parsed.append(
+                _parse_server_config(
+                    raw_config=raw_entry,
+                    field=entry_path,
+                    group_id=group_id,
+                    server_id=server_id,
+                )
+            )
         return cls(tuple(parsed))
 
     def get(self, group_id: str, server_id: int) -> RconServerConfig | None:
