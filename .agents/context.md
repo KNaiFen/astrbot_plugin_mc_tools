@@ -15,7 +15,8 @@
 - 正式数据库：`mcgetter.sqlite3`。
 - AstrBot 接口资料固定到 `4.26.7`、提交 `fed29848ca0b3912ab6a8200a10cd0f2cb080f85`。
 - 运行范围：Python `>=3.10`，AstrBot `>=4.16.0,<5.0.0`；`mctools >=1.4.1,<2` 提供异步 RCON，`tzdata` 保证精简环境可加载北京时间。
-- 当前环境没有配置 Git 用户身份；自动化提交使用单次身份 `Codex <codex@localhost>`，不修改用户或全局配置。
+- Git 提交身份以当前电脑配置为准；未配置时按 `AGENTS.md` 使用单次身份，不依赖旧电脑的配置。
+- 跨电脑迁移步骤见 README；源码 ZIP 不含 Git 历史、虚拟环境、构建产物或 AstrBot 外置数据与配置。项目内没有 GKD、项目级 Skills 或本机绝对路径依赖。
 
 ## 架构摘要
 

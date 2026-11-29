@@ -18,3 +18,7 @@ venv/
 .idea/
 .vscode/
 *.tmp
+
+build/
+dist/
+*.egg-info/

@@ -57,6 +57,25 @@ data/plugin_data/astrbot_mcgetter/
 - 本次及常规插件升级会自动打开已有 schema；只有 schema 版本变化时才需要数据库升级事务。
 - 升级到 `v2.10.0` 时，`v2.9.x` 的按群 RCON JSON 列表会在首次启动时自动展开为多张单服务器配置卡；服务器 ID、地址、端口、密码与启用状态都会保留。更早的单服务器条目已与新格式兼容。
 
+### 迁移到其他电脑
+
+迁移 ZIP 包包含插件源码、依赖清单、字体及许可证、测试和开发文档，不包含 `.git`、虚拟环境、构建产物、缓存或运行数据。本项目是 AstrBot 插件，新电脑需要先安装兼容版本的 AstrBot，不能直接运行 `main.py`。
+
+1. 将 ZIP 中的项目文件夹解压到新电脑的 AstrBot 插件目录，确保 `main.py` 和 `metadata.yaml` 直接位于插件文件夹内，避免多套一层目录。
+2. 在新电脑的 AstrBot Python 环境中安装 `requirements.txt`，不要复制旧电脑的 `.venv`。
+3. 若要保留服务器列表和趋势，先停止旧 AstrBot，再完整复制 `data/plugin_data/astrbot_mcgetter/` 到新 AstrBot 的同名路径；同时迁移 `data/config/` 下本插件对应的实际配置文件。上述路径以各自 AstrBot 部署目录为基准；Docker 环境应复制对应的数据卷内容。这些文件不在源码 ZIP 内。
+4. 若 RCON 密码使用 `env:NAME`，在新 AstrBot 进程环境中重新设置对应变量；保留原平台适配器实例标识和群关系，避免已有会话数据无法对应。
+5. 启动新 AstrBot，用 `/mchelp`、`/mclist`、`/mc` 和 `/mcdata` 检查插件加载、服务器列表、实时状态和历史趋势，并在 WebUI 核对群额外功能和 RCON 配置。
+
+需要重新打包已提交的项目时，可在仓库根目录执行：
+
+```bash
+mkdir -p dist
+git archive --format=zip -9 --prefix=astrbot_mcgetter_enhanced/ --output=dist/astrbot_mcgetter_enhanced-v2.10.0-migration.zip HEAD
+```
+
+该命令仅打包当前提交中跟踪的文件；提交前不要加入虚拟环境、构建产物、缓存或本机专用流程文件。
+
 ## 快速开始
 
 以下管理命令需要 AstrBot 管理员权限：
