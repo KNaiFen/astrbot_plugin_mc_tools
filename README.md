@@ -67,7 +67,7 @@ data/plugin_data/astrbot_mcgetter/
 4. 若 RCON 密码使用 `env:NAME`，在新 AstrBot 进程环境中重新设置对应变量；保留原平台适配器实例标识和群关系，避免已有会话数据无法对应。
 5. 启动新 AstrBot，用 `/mchelp`、`/mclist`、`/mc` 和 `/mcdata` 检查插件加载、服务器列表、实时状态和历史趋势，并在 WebUI 核对群额外功能和 RCON 配置。
 
-需要重新打包已提交的项目时，可在仓库根目录执行：
+需要重新打包已提交的项目时，可在仓库根目录执行（Windows PowerShell 下请用 `New-Item -ItemType Directory -Force -Path dist` 替代 `mkdir -p dist`）：
 
 ```bash
 mkdir -p dist
@@ -458,12 +458,12 @@ Minecraft 协议允许服务器隐藏玩家样本，辅助玩家接口也可能�
 - [Grafana 时间序列策略参考](docs/grafana-trend-strategy.md)
 - [项目协作规则](AGENTS.md)
 
-最小验证：
+最小验证（推荐在项目虚拟环境中执行；部分 macOS/Linux 全局环境需将 `python` 替换为 `python3`）：
 
 ```bash
-python3 -m unittest discover -s tests -v
+python -m unittest discover -s tests -v
 ruff check main.py script tests
-python3 -m compileall -q main.py script tests
+python -m compileall -q main.py script tests
 ```
 
 CI 在 Python 3.10 和 3.12 上执行依赖检查、全量测试、Ruff、编译和 16 MiB 市场包体积门禁。仓库要求每个可独立验证的增量使用中文描述创建 Git 提交。

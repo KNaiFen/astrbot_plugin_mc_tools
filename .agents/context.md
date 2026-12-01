@@ -17,6 +17,7 @@
 - 运行范围：Python `>=3.10`，AstrBot `>=4.16.0,<5.0.0`；`mctools >=1.4.1,<2` 提供异步 RCON，`tzdata` 保证精简环境可加载北京时间。
 - Git 提交身份以当前电脑配置为准；未配置时按 `AGENTS.md` 使用单次身份，不依赖旧电脑的配置。
 - 跨电脑迁移步骤见 README；源码 ZIP 不含 Git 历史、虚拟环境、构建产物或 AstrBot 外置数据与配置。项目内没有 GKD、项目级 Skills 或本机绝对路径依赖。
+- `.gitattributes` 统一约定文本文件使用 LF 换行符，避免 Windows 下检出或 `git archive` 产物变成 CRLF。
 
 ## 架构摘要
 
@@ -94,8 +95,8 @@
 
 ## 当前验证能力
 
-- 编译：`python3 -m compileall -q main.py script tests`
-- 单元测试：`python3 -m unittest discover -s tests -v`
+- 编译：`python -m compileall -q main.py script tests`（推荐在虚拟环境中执行；部分 macOS/Linux 全局环境使用 `python3`）
+- 单元测试：`python -m unittest discover -s tests -v`
 - 静态检查：`ruff check main.py script tests`
 - 覆盖数据库、迁移、共享/RCON 多服务器配置、旧按群 RCON JSON 展开、命令、采样生命周期、参数、假 RCON 服务和 PNG 渲染。
 - CI 使用 Python 3.10/3.12，并检查依赖、Ruff、编译和 16 MiB 市场包上限。

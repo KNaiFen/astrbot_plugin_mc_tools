@@ -241,9 +241,11 @@ schema v3 已经聚合掉的分钟值无法恢复。升级只原样保留现有 
 
 ## 验证
 
+推荐在项目虚拟环境中执行（部分 macOS/Linux 全局环境需将 `python` 替换为 `python3`）：
+
 ```bash
-python3 -m compileall -q main.py script tests
-python3 -m unittest discover -s tests -v
+python -m compileall -q main.py script tests
+python -m unittest discover -s tests -v
 ruff check main.py script tests
 ```
 

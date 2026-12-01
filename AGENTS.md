@@ -15,7 +15,7 @@
 
 ## 项目约束
 
-- 这是 AstrBot 的 Minecraft Java 服务器状态查询与 RCON 远程控制插件，当前插件版本为 `v2.9.0`，SQLite schema 版本为 `5`。
+- 这是 AstrBot 的 Minecraft Java 服务器状态查询与 RCON 远程控制插件，当前插件版本为 `v2.10.0`，SQLite schema 版本为 `5`。
 - `main.py` 中的命令名称、参数语义和权限是用户可见契约；未获明确授权时保持兼容。
 - `/mc`、`/mcdata` 可按唯一名称片段查询；ID 和完整名称优先，多结果必须拒绝执行。`/mcget`、`/mcdel`、`/mcup` 保持精确名称或 ID 语义。
 - `_conf_schema.json` 的群额外功能、子群关系、通报目标和 RCON 条目以 AstrBot 配置为唯一事实源，不得镜像到 SQLite；同一配置只在同一平台适配器实例内生效。
@@ -44,7 +44,7 @@
 
 ## 验证要求
 
-- Python 改动至少执行：`python3 -m compileall -q main.py script tests`。
+- Python 改动至少执行：`python -m compileall -q main.py script tests`（推荐在虚拟环境中执行；部分 macOS/Linux 全局环境使用 `python3`）。
 - 提交前执行 `ruff check main.py script tests`，不得新增默认规则错误。
 - 存储逻辑改动需要覆盖临时目录中的读写、迁移、损坏恢复和并发场景。
 - 图片逻辑改动需要实际生成 PNG，并校验可解码、尺寸合理及关键文字不越界。
