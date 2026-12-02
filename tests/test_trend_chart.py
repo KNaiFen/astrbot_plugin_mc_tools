@@ -1,5 +1,6 @@
 import base64
 import io
+import math
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -8,21 +9,31 @@ from zoneinfo import ZoneInfo
 from PIL import Image, ImageDraw
 
 from script.trend_chart import (
+    AVG_COLOR,
     AXIS_CANDIDATE_COUNT,
     BUNDLED_FONT_PATH,
-    CURVE,
-    UNREACHABLE_LANE_HEIGHT,
+    DAY_BAND_BG,
+    DAY_DIVIDER,
+    PEAK_COLOR,
+    PLOT_LEFT_PIXELS,
+    SOFT_Y_FLOOR,
+    STATUS_ONLINE,
+    STATUS_STRIP_GAP,
+    STATUS_STRIP_HEIGHT,
     TrendSeriesPoint,
     _load_font,
     aggregate_history_max,
     build_day_divider_timestamps,
+    build_natural_time_ticks,
     build_target_timestamps,
     calculate_query_interval,
-    format_axis_timestamp,
     filter_points_in_gaps,
+    format_axis_timestamp,
     generate_trend_chart_image,
     max_data_points_for_width,
+    nice_y_ticks,
     normalize_gap_ranges,
+    select_chart_mode,
     select_marker_points,
     select_time_labels,
     should_show_points,
@@ -35,7 +46,14 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 def is_unreachable_pixel(pixel):
     red, green, blue = pixel
-    return red >= 120 and red >= green + 35 and red >= blue + 35
+    return red >= 140 and red >= green + 40 and red >= blue + 40
+
+
+def near_color(pixel, expected, tolerance=35):
+    return all(
+        abs(actual - target) <= tolerance
+        for actual, target in zip(pixel, expected)
+    )
 
 
 class TrendChartTests(unittest.TestCase):
@@ -100,13 +118,26 @@ class TrendChartTests(unittest.TestCase):
 
         self.assertEqual(max_points, 890)
         self.assertEqual(calculate_query_interval(24 * 3600), 2 * 60)
+        self.assertEqual(calculate_query_interval(48 * 3600), 5 * 60)
         self.assertEqual(calculate_query_interval(7 * 24 * 3600), 15 * 60)
+        self.assertEqual(calculate_query_interval(30 * 24 * 3600), 60 * 60)
         self.assertEqual(calculate_query_interval(365 * 24 * 3600), 12 * 3600)
         self.assertLessEqual(
             (24 * 3600 + calculate_query_interval(24 * 3600) - 1)
             // calculate_query_interval(24 * 3600),
             max_points,
         )
+
+    def test_nice_y_ticks_applies_soft_floor_for_low_counts(self):
+        for low in (0, 1, 2, 3, 4):
+            ticks, top = nice_y_ticks(low)
+            self.assertEqual(ticks, [0, 1, 2, 3, 4])
+            self.assertEqual(top, SOFT_Y_FLOOR)
+        self.assertEqual(nice_y_ticks(5), ([0, 1, 2, 3, 4, 5], 5))
+        ticks_17, top_17 = nice_y_ticks(17)
+        self.assertGreaterEqual(top_17, 17)
+        self.assertEqual(ticks_17[0], 0)
+        self.assertEqual(ticks_17[-1], top_17)
 
     def test_display_buckets_use_maximum_and_are_not_limited_to_axis_labels(self):
         history = [
@@ -133,6 +164,171 @@ class TrendChartTests(unittest.TestCase):
             [point.count for point in five_minutes[:3]],
             [4, 6, 6],
         )
+
+    def test_aggregate_merges_multi_stats_and_propagates_incompleteness(self):
+        complete_points = [
+            TrendSeriesPoint(
+                timestamp=30,
+                count=6,
+                resolution_minutes=1,
+                min_count=2,
+                avg_count=4.0,
+                active_minutes=1.0,
+                weight_minutes=1,
+                stats_complete=True,
+            ),
+            TrendSeriesPoint(
+                timestamp=90,
+                count=0,
+                resolution_minutes=1,
+                min_count=0,
+                avg_count=0.0,
+                active_minutes=0.0,
+                weight_minutes=1,
+                stats_complete=True,
+            ),
+        ]
+        merged = aggregate_history_max(
+            complete_points,
+            0,
+            300,
+            interval_seconds=300,
+        )
+        self.assertEqual(len(merged), 1)
+        self.assertTrue(merged[0].stats_complete)
+        self.assertEqual(merged[0].count, 6)
+        self.assertEqual(merged[0].min_count, 0)
+        self.assertAlmostEqual(merged[0].avg_count, 2.0)
+        self.assertAlmostEqual(merged[0].active_minutes, 1.0)
+        self.assertEqual(merged[0].weight_minutes, 2)
+
+        mixed = aggregate_history_max(
+            [*complete_points, (150, 3, 1)],
+            0,
+            300,
+            interval_seconds=300,
+        )
+        self.assertFalse(mixed[0].stats_complete)
+        self.assertIsNone(mixed[0].avg_count)
+        self.assertIsNone(mixed[0].active_minutes)
+
+    def test_select_chart_mode_adapts_to_range_sparsity_and_completeness(self):
+        # 24 小时短周期 -> 阶梯面积图
+        short_series = [
+            TrendSeriesPoint(
+                timestamp=index * 120,
+                count=3 if index % 5 == 0 else 0,
+                resolution_minutes=2,
+                min_count=0,
+                avg_count=1.5 if index % 5 == 0 else 0.0,
+                active_minutes=1.0 if index % 5 == 0 else 0.0,
+                weight_minutes=2,
+                stats_complete=True,
+            )
+            for index in range(100)
+        ]
+        self.assertEqual(
+            select_chart_mode(short_series, 24 * 3600, display_interval=120),
+            "step_area",
+        )
+
+        # 30 天长草服仅 1 次登录 -> 稀疏脉冲柱模式
+        sparse_30d = [
+            TrendSeriesPoint(
+                timestamp=index * 3600,
+                count=1 if index == 300 else 0,
+                resolution_minutes=60,
+                min_count=0,
+                avg_count=(5 / 60) if index == 300 else 0.0,
+                active_minutes=5.0 if index == 300 else 0.0,
+                weight_minutes=60,
+                stats_complete=True,
+            )
+            for index in range(720)
+        ]
+        self.assertEqual(
+            select_chart_mode(sparse_30d, 30 * 24 * 3600, display_interval=3600),
+            "sparse_impulse",
+        )
+
+        # 7 天常态活跃 + 完整统计 -> 峰值包络与均值主线
+        active_7d = [
+            TrendSeriesPoint(
+                timestamp=index * 900,
+                count=8 if index % 4 != 0 else 0,
+                resolution_minutes=15,
+                min_count=2 if index % 4 != 0 else 0,
+                avg_count=5.0 if index % 4 != 0 else 0.0,
+                active_minutes=15.0 if index % 4 != 0 else 0.0,
+                weight_minutes=15,
+                stats_complete=True,
+            )
+            for index in range(672)
+        ]
+        self.assertEqual(
+            select_chart_mode(active_7d, 7 * 24 * 3600, display_interval=900),
+            "range_band",
+        )
+
+        # 365 天全年活跃大服（即便每桶只采样少量分钟，只要大量桶非零也绝不误入稀疏脉冲柱）
+        yearly_active = [
+            TrendSeriesPoint(
+                timestamp=index * 12 * 3600,
+                count=10 if index % 2 == 0 else 0,
+                resolution_minutes=720,
+                min_count=0,
+                avg_count=4.0 if index % 2 == 0 else 0.0,
+                active_minutes=2.0 if index % 2 == 0 else 0.0,
+                weight_minutes=6,
+                stats_complete=True,
+            )
+            for index in range(730)
+        ]
+        self.assertEqual(
+            select_chart_mode(
+                yearly_active, 365 * 24 * 3600, display_interval=12 * 3600
+            ),
+            "range_band",
+        )
+
+        # 7 天常态活跃但全是旧版无均值数据 -> 降级阶梯面积图，不伪造均值
+        legacy_active_7d = [
+            TrendSeriesPoint(
+                timestamp=index * 900,
+                count=8 if index % 4 != 0 else 0,
+                resolution_minutes=15,
+                stats_complete=False,
+            )
+            for index in range(672)
+        ]
+        self.assertEqual(
+            select_chart_mode(
+                legacy_active_7d, 7 * 24 * 3600, display_interval=900
+            ),
+            "step_area",
+        )
+
+    def test_natural_time_ticks_align_to_clean_shanghai_boundaries(self):
+        start_24h = int(datetime(2026, 7, 18, 2, 40, tzinfo=SHANGHAI).timestamp())
+        ticks_24h = build_natural_time_ticks(start_24h, start_24h + 24 * 3600)
+        self.assertGreaterEqual(len(ticks_24h), 5)
+        for ts, _label in ticks_24h:
+            dt = datetime.fromtimestamp(ts, SHANGHAI)
+            self.assertEqual(dt.minute, 0)
+            self.assertEqual(dt.hour % 4, 0)
+
+        start_7d = int(datetime(2026, 7, 11, 2, 40, tzinfo=SHANGHAI).timestamp())
+        ticks_7d = build_natural_time_ticks(start_7d, start_7d + 7 * 24 * 3600)
+        self.assertEqual(len(ticks_7d), 7)
+        for ts, _label in ticks_7d:
+            dt = datetime.fromtimestamp(ts, SHANGHAI)
+            self.assertEqual((dt.hour, dt.minute), (0, 0))
+
+        start_year = int(datetime(2025, 11, 15, 0, 0, tzinfo=SHANGHAI).timestamp())
+        ticks_year = build_natural_time_ticks(
+            start_year, start_year + 365 * 24 * 3600
+        )
+        self.assertTrue(any("2026-01" in label for _ts, label in ticks_year))
 
     def test_long_sampling_gap_creates_curve_break(self):
         history = [
@@ -165,13 +361,8 @@ class TrendChartTests(unittest.TestCase):
         )
         visible = filter_points_in_gaps(series, gaps)
 
-        inferred_runs = split_series_on_gaps(
-            visible,
-        )
-        explicit_runs = split_series_on_gaps(
-            visible,
-            explicit_gaps=gaps,
-        )
+        inferred_runs = split_series_on_gaps(visible)
+        explicit_runs = split_series_on_gaps(visible, explicit_gaps=gaps)
 
         self.assertEqual(gaps, [(3600, 5340)])
         self.assertNotIn(4500, {point.timestamp for point in visible})
@@ -205,7 +396,7 @@ class TrendChartTests(unittest.TestCase):
         self.assertTrue(all(len(run) == 1 for run in runs))
 
     def test_contiguous_bucket_coverage_stays_connected(self):
-        for resolution_minutes in (1, 10, 30, 60):
+        for resolution_minutes in (1, 5, 10, 15, 30, 60):
             resolution_seconds = resolution_minutes * 60
             series = [
                 TrendSeriesPoint(
@@ -327,7 +518,7 @@ class TrendChartTests(unittest.TestCase):
 
         encoded = generate_trend_chart_image(
             history,
-            "测试服务器",
+            "[1]测试服务器",
             start_time=start,
             end_time=end,
             range_label="24 小时",
@@ -338,13 +529,13 @@ class TrendChartTests(unittest.TestCase):
 
         self.assertEqual(image.format, "PNG")
         self.assertEqual(image.size, (1000, 520))
-        self.assertGreater(len(payload), 10_000)
+        self.assertGreater(len(payload), 8_000)
         self.assertLess(len(encoded.encode("ascii")), 64 * 1024)
         self.assertEqual(image.mode, "P")
         self.assertIsNotNone(image.getbbox())
         self.assertGreater(len(image.getcolors(maxcolors=1_000_000)), 20)
 
-    def test_unreachable_lane_separates_zero_and_keeps_subpixel_gap_visible(self):
+    def test_status_strip_separates_online_and_keeps_subpixel_gap_visible(self):
         start = int(datetime(2026, 7, 12, 12, tzinfo=SHANGHAI).timestamp())
         end = start + 7 * 24 * 3600
         history = [
@@ -356,7 +547,7 @@ class TrendChartTests(unittest.TestCase):
 
         encoded = generate_trend_chart_image(
             history,
-            "测试服务器",
+            "[1]测试服务器",
             start_time=start,
             end_time=end,
             range_label="7 天",
@@ -367,18 +558,14 @@ class TrendChartTests(unittest.TestCase):
             ],
         )
         image = Image.open(io.BytesIO(base64.b64decode(encoded))).convert("RGB")
-
-        def near_color(pixel, expected):
-            return all(
-                abs(actual - target) <= 45
-                for actual, target in zip(pixel, expected)
-            )
+        strip_y0 = image.height - 88 + STATUS_STRIP_GAP
+        strip_y1 = strip_y0 + STATUS_STRIP_HEIGHT
 
         red_x_positions = sorted(
             {
                 x
-                for y in range(image.height - 80, image.height - 60)
-                for x in range(100, image.width - 30)
+                for y in range(strip_y0, strip_y1 + 1)
+                for x in range(PLOT_LEFT_PIXELS, image.width - 40)
                 if is_unreachable_pixel(image.getpixel((x, y)))
             }
         )
@@ -386,42 +573,52 @@ class TrendChartTests(unittest.TestCase):
             following > previous + 1
             for previous, following in zip(red_x_positions, red_x_positions[1:])
         ) + bool(red_x_positions)
-        green_rows = [
-            y
-            for y in range(110, image.height - 60)
-            for x in range(100, image.width - 30)
-            if near_color(image.getpixel((x, y)), CURVE)
-        ]
-
-        self.assertGreaterEqual(red_groups, 2)
-        self.assertTrue(green_rows)
-        self.assertGreaterEqual(
-            image.height - 70 - max(green_rows),
-            UNREACHABLE_LANE_HEIGHT - 4,
+        online_pixels = sum(
+            near_color(image.getpixel((x, strip_y0 + 2)), STATUS_ONLINE, tolerance=30)
+            for x in range(PLOT_LEFT_PIXELS, image.width - 40)
         )
 
-    def test_two_day_png_contains_dashed_midnight_dividers(self):
+        self.assertGreaterEqual(red_groups, 2)
+        self.assertGreater(online_pixels, 400)
+
+    def test_two_day_png_uses_neutral_day_bands_without_red_dividers(self):
         start = int(datetime(2026, 1, 30, 12, tzinfo=SHANGHAI).timestamp())
         end = start + 2 * 24 * 3600
         encoded = generate_trend_chart_image(
             [],
-            "测试服务器",
+            "[1]测试服务器",
             start_time=start,
             end_time=end,
             range_label="2 天",
         )
         image = Image.open(io.BytesIO(base64.b64decode(encoded))).convert("RGB")
 
+        # 确认 2 天图无故障时绘图区完全没有红色跨日线
+        red_plot_pixels = sum(
+            is_unreachable_pixel(image.getpixel((x, y)))
+            for y in range(114, image.height - 88)
+            for x in range(PLOT_LEFT_PIXELS, image.width - 40)
+        )
+        self.assertEqual(red_plot_pixels, 0)
+
+        # 确认零点处有中性竖线以及单双日交替背景色
         for timestamp in build_day_divider_timestamps(start, end):
-            expected_x = round(78 + 890 * (timestamp - start) / (end - start))
-            red_rows = {
+            expected_x = round(
+                PLOT_LEFT_PIXELS + 890 * (timestamp - start) / (end - start)
+            )
+            divider_rows = {
                 y
-                for x in range(expected_x - 2, expected_x + 3)
-                for y in range(112, image.height - 70)
-                if is_unreachable_pixel(image.getpixel((x, y)))
+                for x in range(expected_x - 1, expected_x + 2)
+                for y in range(120, image.height - 95)
+                if near_color(image.getpixel((x, y)), DAY_DIVIDER, tolerance=18)
             }
-            self.assertGreater(len(red_rows), 30)
-            self.assertLess(len(red_rows), image.height - 182)
+            self.assertGreater(len(divider_rows), 100)
+
+        # 中间那一天应使用交替背景带色
+        mid_day_x = round(PLOT_LEFT_PIXELS + 890 * 0.5)
+        self.assertTrue(
+            near_color(image.getpixel((mid_day_x, 220)), DAY_BAND_BG, tolerance=12)
+        )
 
     def test_open_unreachable_interval_renders_without_population_points(self):
         start = int(datetime(2026, 7, 18, 12, tzinfo=SHANGHAI).timestamp())
@@ -429,7 +626,7 @@ class TrendChartTests(unittest.TestCase):
 
         encoded = generate_trend_chart_image(
             [],
-            "测试服务器",
+            "[1]测试服务器",
             start_time=start,
             end_time=end,
             range_label="24 小时",
@@ -437,14 +634,82 @@ class TrendChartTests(unittest.TestCase):
         )
         payload = base64.b64decode(encoded)
         image = Image.open(io.BytesIO(payload)).convert("RGB")
+        strip_y = image.height - 88 + STATUS_STRIP_GAP + 2
         red_pixels = sum(
-            is_unreachable_pixel(image.getpixel((x, y)))
-            for y in range(image.height - 80, image.height - 60)
-            for x in range(100, image.width - 30)
+            is_unreachable_pixel(image.getpixel((x, strip_y)))
+            for x in range(PLOT_LEFT_PIXELS, image.width - 40)
         )
 
-        self.assertGreater(red_pixels, 100)
+        self.assertGreater(red_pixels, 400)
         self.assertLess(len(encoded.encode("ascii")), 64 * 1024)
+
+    def test_sparse_and_range_band_modes_render_distinct_compact_pngs(self):
+        end = int(datetime(2026, 7, 20, 12, 0, tzinfo=SHANGHAI).timestamp())
+
+        # 30 天长草服单次登录 5 分钟
+        start_30d = end - 30 * 24 * 3600
+        sparse_history = [
+            TrendSeriesPoint(
+                timestamp=start_30d + hour * 3600 + 1800,
+                count=1 if hour == 360 else 0,
+                resolution_minutes=60,
+                min_count=0,
+                avg_count=(5.0 / 60.0) if hour == 360 else 0.0,
+                active_minutes=5.0 if hour == 360 else 0.0,
+                weight_minutes=60,
+                stats_complete=True,
+            )
+            for hour in range(30 * 24)
+        ]
+        sparse_b64 = generate_trend_chart_image(
+            sparse_history,
+            "[2]长草归档服",
+            start_time=start_30d,
+            end_time=end,
+            range_label="30 天",
+        )
+        sparse_img = Image.open(io.BytesIO(base64.b64decode(sparse_b64))).convert("RGB")
+        self.assertEqual(sparse_img.size, (1000, 520))
+        self.assertLess(len(sparse_b64.encode("ascii")), 64 * 1024)
+        # 确认 1 人脉冲柱未撑满上半屏（因为有 Y 轴软地板 4）
+        upper_peak_pixels = sum(
+            near_color(sparse_img.getpixel((x, y)), PEAK_COLOR, tolerance=45)
+            for y in range(120, 220)
+            for x in range(PLOT_LEFT_PIXELS, sparse_img.width - 40)
+        )
+        self.assertEqual(upper_peak_pixels, 0)
+
+        # 7 天活跃服（峰值包络 + 均值主线）
+        start_7d = end - 7 * 24 * 3600
+        active_history = [
+            TrendSeriesPoint(
+                timestamp=start_7d + step * 900 + 450,
+                count=int(4 + 5 * abs(math.sin(step / 12.0))),
+                resolution_minutes=15,
+                min_count=int(1 + 2 * abs(math.sin(step / 12.0))),
+                avg_count=2.5 + 3.0 * abs(math.sin(step / 12.0)),
+                active_minutes=15.0,
+                weight_minutes=15,
+                stats_complete=True,
+            )
+            for step in range(7 * 24 * 4)
+        ]
+        band_b64 = generate_trend_chart_image(
+            active_history,
+            "[3]活跃生存服",
+            start_time=start_7d,
+            end_time=end,
+            range_label="7 天",
+        )
+        band_img = Image.open(io.BytesIO(base64.b64decode(band_b64))).convert("RGB")
+        self.assertEqual(band_img.size, (1000, 520))
+        self.assertLess(len(band_b64.encode("ascii")), 64 * 1024)
+        avg_line_pixels = sum(
+            near_color(band_img.getpixel((x, y)), AVG_COLOR, tolerance=40)
+            for y in range(120, band_img.height - 95)
+            for x in range(PLOT_LEFT_PIXELS, band_img.width - 40)
+        )
+        self.assertGreater(avg_line_pixels, 200)
 
 
 if __name__ == "__main__":

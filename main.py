@@ -1363,7 +1363,7 @@ class MyPlugin(Star):
                     end_time,
                     interval_seconds=query_interval,
                 )
-                history: list[tuple[int, int, int]] = []
+                history: list[Any] = []
                 for point in points:
                     resolution = max(
                         0,
@@ -1375,7 +1375,13 @@ class MyPlugin(Star):
                         or point.timestamp - half_bucket > end_time
                     ):
                         continue
-                    history.append((point.timestamp, point.count, resolution))
+                    if (
+                        getattr(point, "avg_count", None) is not None
+                        or getattr(point, "stats_complete", None) is not None
+                    ):
+                        history.append(point)
+                    else:
+                        history.append((point.timestamp, point.count, resolution))
                 gaps = await self.database.get_trend_gaps(
                     scope_id,
                     server["id"],

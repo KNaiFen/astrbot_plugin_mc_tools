@@ -1452,6 +1452,31 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(results), MAIN.MAX_TREND_IMAGES + 1)
         self.assertIn("每次最多返回", results[-1])
 
+    async def test_mcdata_preserves_multi_stat_trend_points_for_renderer(self):
+        rich_point = types.SimpleNamespace(
+            timestamp=99_000,
+            count=6,
+            resolution_minutes=15,
+            min_count=1,
+            avg_count=2.5,
+            active_minutes=8.0,
+            weight_minutes=15,
+            stats_complete=True,
+        )
+        self.plugin.database.get_trend_points.return_value = [rich_point]
+        with (
+            patch.object(MAIN.time, "time", return_value=100_000),
+            patch.object(
+                MAIN,
+                "generate_trend_chart_image",
+                return_value="chart",
+            ) as render,
+        ):
+            results = await collect_results(self.plugin.mcdata(self.event, "9", "7d"))
+
+        self.assertEqual(results, [["chart"]])
+        self.assertEqual(render.call_args.args[0], [rich_point])
+
 
 class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
