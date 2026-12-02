@@ -9,7 +9,7 @@
 ## 当前状态
 
 - 当前插件版本：`v2.10.0`。
-- SQLite schema：`5`。
+- SQLite schema：`6`。
 - 项目当前未声明所属 Git 仓库地址；`metadata.yaml` 的 `repo` 保持为空，避免关联旧项目更新。
 - 数据目录：`data/plugin_data/astrbot_mcgetter/`。
 - 正式数据库：`mcgetter.sqlite3`。
@@ -22,7 +22,7 @@
 ## 架构摘要
 
 - `main.py`：11 个命令、统一会话 scope、SQLite 生命周期、实时查询、分钟采样、玩家进出通报、RCON 路由和小时压缩调度。
-- `script/database.py`：五表 schema v5、scope 配额、唯一地址、CRUD、趋势与失败区间事务、显示桶 MAX、分层压缩和旧 JSON 原子迁移。
+- `script/database.py`：五表 schema v6、scope 配额、唯一地址、CRUD、趋势多统计与失败区间事务、北京时间对齐显示桶聚合、单 SQL 分层压缩和旧 JSON 原子迁移。
 - `script/group_sharing.py`：解析 AstrBot 群额外功能配置，校验子群与通报目标，并将 scope 和主动消息路由限制在同一平台实例。
 - `script/player_notifications.py`：维护内存玩家基线，计算实名/匿名进出事件并生成最多 100 行的合并消息。
 - `script/mcdata_args.py`：`/mcdata` 参数兼容、单位与 365 天边界。
@@ -30,7 +30,7 @@
 - `script/rcon_config.py`：解析每服务器一项的 RCON 表单卡，为每个服务器 ID 保存独立主机、端口和密码，并迁移旧按群 JSON。
 - `script/rcon_executor.py`：一次性异步 RCON 连接、分片响应、同目标串行、全局并发与结构化不确定结果。
 - `script/server_match.py`：ID、完整名称、忽略大小写的唯一名称片段匹配和候选提示。
-- `script/trend_chart.py`：Grafana 式像素查询间隔、显示桶 MAX、严格桶覆盖断线、红色 `-1` 故障轨道、共线点精简、北京时间跨日线和紧凑调色板 PNG。
+- `script/trend_chart.py`：暗黑卡片视觉、KPI 摘要、自然时间刻度、Y 轴软地板、短周期阶梯面积 / 长周期均值主线与峰值包络 / 长草服脉冲柱与峰顶胶囊、严格桶覆盖断线、底部状态条故障呈现、中性跨日交替带和紧凑 96 色 PNG。
 - `script/get_server_info.py`：轻量 `mcstatus` 与单服查询时按需获取的 CSU 玩家列表。
 - `script/server_address.py`：服务器地址规范化、端口校验和最终非公网端点阻断。
 - `resource/NotoSansCJKsc-Regular.subset.otf`：OFL-1.1 的约 3.2 MiB 常用中文字体子集；许可证和来源见 `resource/README.md`。
@@ -41,9 +41,9 @@
 - 当前持久化只使用 SQLite；数据库存在后不得更新旧 JSON。
 - 首次迁移严格支持 JSON `2.0` 至 `2.3`、旧顶层服务器和旧单服 `trend`；坏字段整体失败，旧文件原地只读保留。
 - 服务器 ID 在 scope 内单调递增且不复用。
-- 趋势当前 24 小时为 1 分钟、24 小时至 7 天为 10 分钟、7 天至 30 天为 30 分钟、30 天以上为永久 60 分钟最大值桶。
-- schema v5 以 `(scope_id, server_id, bucket_start, bucket_minutes)` 为趋势主键；旧粗粒度点不会被伪造为分钟数据，可与新点共存并由后续压缩归并。
-- 连续查询失败使用 `trend_gaps` 半开区间永久保留；失败不写人数 0 或 -1，下一次成功关闭区间，迟到事件不能重开已结束缺口。`-1` 仅为图表渲染哨兵。
+- 趋势当前 48 小时为 1 分钟、48 小时至 7 天为 5 分钟、7 天至 30 天为 15 分钟、30 天以上为永久 60 分钟多统计桶（保存 `max_online`、`min_online`、`sum_online`、`active_minutes`、`weight_minutes`、`sample_count` 和 `stats_complete`）。
+- schema v6 仍以 `(scope_id, server_id, bucket_start, bucket_minutes)` 为趋势主键，保留 `10/30` 分钟合法约束以兼容旧库历史点；1 分钟桶采用分钟槽位时间加权以防重复 `/mc` 污染均值，历史旧粗桶标记 `stats_complete=0` 且在 30 天外自然归并进 60 分钟层。
+- 连续查询失败使用 `trend_gaps` 半开区间永久保留；失败不写人数 0 或 -1，下一次成功关闭区间，迟到事件不能重开已结束缺口。趋势图通过底部健康状态条和淡红背景带展示故障，不污染人数 Y 轴。
 - 所有存储时间为 Unix 秒，显示为 `Asia/Shanghai`。
 - 删除服务器必须级联删除趋势点和失败区间。
 - 默认运行时 scope 为 `session:{event.unified_msg_origin}`；共享子群使用同平台实例的主群 scope。旧纯群号 scope 首次访问时原子迁移，归属不明的旧空私聊 scope 不自动认领。
