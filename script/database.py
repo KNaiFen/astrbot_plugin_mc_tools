@@ -19,15 +19,19 @@ import aiosqlite
 logger = logging.getLogger("astrbot")
 
 DATABASE_FILENAME = "mcgetter.sqlite3"
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 MAX_SERVERS_PER_SCOPE = 50
 ONE_MINUTE = 1
+FIVE_MINUTES = 5
 TEN_MINUTES = 10
+FIFTEEN_MINUTES = 15
 THIRTY_MINUTES = 30
 SIXTY_MINUTES = 60
 DAY_SECONDS = 24 * 60 * 60
+TWO_DAYS_SECONDS = 2 * DAY_SECONDS
 WEEK_SECONDS = 7 * DAY_SECONDS
 MONTH_SECONDS = 30 * DAY_SECONDS
+SHANGHAI_OFFSET_SECONDS = 8 * 60 * 60
 AUTO_CLEANUP_DAYS = 10
 
 _BACKUP_MARKERS = (".invalid-", ".empty-", ".corrupt-")
@@ -41,9 +45,17 @@ _TREND_POINTS_SCHEMA = """
         scope_id TEXT NOT NULL,
         server_id INTEGER NOT NULL,
         bucket_start INTEGER NOT NULL,
-        bucket_minutes INTEGER NOT NULL CHECK (bucket_minutes IN (1, 10, 30, 60)),
+        bucket_minutes INTEGER NOT NULL
+            CHECK (bucket_minutes IN (1, 5, 10, 15, 30, 60)),
         max_online INTEGER NOT NULL CHECK (max_online >= 0),
+        min_online INTEGER NOT NULL
+            CHECK (min_online >= 0 AND min_online <= max_online),
+        sum_online REAL NOT NULL CHECK (sum_online >= 0),
+        active_minutes REAL NOT NULL DEFAULT 0 CHECK (active_minutes >= 0),
+        weight_minutes INTEGER NOT NULL DEFAULT 1 CHECK (weight_minutes > 0),
         sample_count INTEGER NOT NULL DEFAULT 1 CHECK (sample_count > 0),
+        stats_complete INTEGER NOT NULL DEFAULT 1
+            CHECK (stats_complete IN (0, 1)),
         PRIMARY KEY (scope_id, server_id, bucket_start, bucket_minutes),
         FOREIGN KEY (scope_id, server_id)
             REFERENCES servers(scope_id, server_id) ON DELETE CASCADE
@@ -125,6 +137,11 @@ class TrendPoint:
     count: int
     resolution_minutes: int
     sample_count: int
+    min_count: int | None = None
+    avg_count: float | None = None
+    active_minutes: float | None = None
+    weight_minutes: int | None = None
+    stats_complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -141,12 +158,12 @@ def bucket_start(timestamp: int, minutes: int) -> int:
 
 def resolution_for_timestamp(timestamp: int, now: int) -> int:
     age = max(0, now - timestamp)
-    if age < DAY_SECONDS:
+    if age < TWO_DAYS_SECONDS:
         return ONE_MINUTE
     if age < WEEK_SECONDS:
-        return TEN_MINUTES
+        return FIVE_MINUTES
     if age < MONTH_SECONDS:
-        return THIRTY_MINUTES
+        return FIFTEEN_MINUTES
     return SIXTY_MINUTES
 
 
@@ -542,11 +559,12 @@ class McDatabase:
                     await connection.execute(
                         "DROP INDEX IF EXISTS idx_servers_scope_host"
                     )
-                if current_version < 4:
+                if current_version < 6:
                     cursor = await connection.execute(
                         "PRAGMA table_info('trend_points')"
                     )
                     table_info = await cursor.fetchall()
+                    column_names = {row["name"] for row in table_info}
                     primary_key = [
                         row["name"]
                         for row in sorted(
@@ -554,12 +572,24 @@ class McDatabase:
                             key=lambda row: int(row["pk"]),
                         )
                     ]
-                    if primary_key != [
-                        "scope_id",
-                        "server_id",
-                        "bucket_start",
-                        "bucket_minutes",
-                    ]:
+                    required_v6_columns = {
+                        "min_online",
+                        "sum_online",
+                        "active_minutes",
+                        "weight_minutes",
+                        "stats_complete",
+                    }
+                    needs_rebuild = (
+                        primary_key
+                        != [
+                            "scope_id",
+                            "server_id",
+                            "bucket_start",
+                            "bucket_minutes",
+                        ]
+                        or not required_v6_columns.issubset(column_names)
+                    )
+                    if needs_rebuild:
                         await connection.execute(
                             "DROP INDEX IF EXISTS idx_trend_rollup"
                         )
@@ -571,10 +601,33 @@ class McDatabase:
                             """
                             INSERT INTO trend_points(
                                 scope_id, server_id, bucket_start, bucket_minutes,
-                                max_online, sample_count
+                                max_online, min_online, sum_online, active_minutes,
+                                weight_minutes, sample_count, stats_complete
                             )
-                            SELECT scope_id, server_id, bucket_start, bucket_minutes,
-                                   max_online, sample_count
+                            SELECT
+                                scope_id,
+                                server_id,
+                                bucket_start,
+                                bucket_minutes,
+                                max_online,
+                                max_online,
+                                CAST(
+                                    max_online * MAX(1, MIN(bucket_minutes, sample_count))
+                                    AS REAL
+                                ),
+                                CAST(
+                                    CASE
+                                        WHEN max_online > 0
+                                            THEN MAX(1, MIN(bucket_minutes, sample_count))
+                                        ELSE 0
+                                    END AS REAL
+                                ),
+                                MAX(1, MIN(bucket_minutes, sample_count)),
+                                sample_count,
+                                CASE
+                                    WHEN bucket_minutes = 1 AND sample_count = 1 THEN 1
+                                    ELSE 0
+                                END
                             FROM trend_points_legacy
                             """
                         )
@@ -667,16 +720,59 @@ class McDatabase:
                     )
 
                 for server_id, history in scope["trends"].items():
+                    minute_slots: dict[int, list[int]] = {}
                     for point in history:
-                        timestamp = int(point["ts"])
-                        resolution = resolution_for_timestamp(timestamp, now)
-                        await self._upsert_point(
+                        minute_start = bucket_start(int(point["ts"]), ONE_MINUTE)
+                        minute_slots.setdefault(minute_start, []).append(
+                            max(0, int(point["count"]))
+                        )
+
+                    aggregated_buckets: dict[tuple[int, int], list[Any]] = {}
+                    for minute_start, counts in sorted(minute_slots.items()):
+                        resolution = resolution_for_timestamp(minute_start, now)
+                        target_start = bucket_start(minute_start, resolution)
+                        minute_max = max(counts)
+                        minute_min = min(counts)
+                        minute_samples = len(counts)
+                        minute_avg = sum(counts) / minute_samples
+                        minute_active = (
+                            sum(1 for value in counts if value > 0) / minute_samples
+                        )
+                        bucket_key = (target_start, resolution)
+                        existing = aggregated_buckets.get(bucket_key)
+                        if existing is None:
+                            aggregated_buckets[bucket_key] = [
+                                minute_max,
+                                minute_min,
+                                minute_avg,
+                                minute_active,
+                                1,
+                                minute_samples,
+                            ]
+                        else:
+                            existing[0] = max(existing[0], minute_max)
+                            existing[1] = min(existing[1], minute_min)
+                            existing[2] += minute_avg
+                            existing[3] += minute_active
+                            existing[4] += 1
+                            existing[5] += minute_samples
+
+                    for (target_start, resolution), stats in sorted(
+                        aggregated_buckets.items()
+                    ):
+                        await self._upsert_bucket(
                             connection,
                             scope_id=scope_id,
                             server_id=int(server_id),
-                            timestamp=timestamp,
-                            count=int(point["count"]),
+                            bucket_start_ts=target_start,
                             resolution_minutes=resolution,
+                            max_online=stats[0],
+                            min_online=stats[1],
+                            sum_online=stats[2],
+                            active_minutes=stats[3],
+                            weight_minutes=stats[4],
+                            sample_count=stats[5],
+                            stats_complete=1,
                         )
 
             await connection.execute(
@@ -751,10 +847,12 @@ class McDatabase:
                 """
                 INSERT INTO trend_points(
                     scope_id, server_id, bucket_start, bucket_minutes,
-                    max_online, sample_count
+                    max_online, min_online, sum_online, active_minutes,
+                    weight_minutes, sample_count, stats_complete
                 )
                 SELECT ?, server_id, bucket_start, bucket_minutes,
-                       max_online, sample_count
+                       max_online, min_online, sum_online, active_minutes,
+                       weight_minutes, sample_count, stats_complete
                 FROM trend_points
                 WHERE scope_id = ?
                 """,
@@ -1096,6 +1194,127 @@ class McDatabase:
             (timestamp, scope_id, server_id, timestamp, timestamp),
         )
 
+    async def _upsert_bucket(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        scope_id: str,
+        server_id: int,
+        bucket_start_ts: int,
+        resolution_minutes: int,
+        max_online: int,
+        min_online: int,
+        sum_online: float,
+        active_minutes: float,
+        weight_minutes: int,
+        sample_count: int = 1,
+        stats_complete: int = 1,
+    ) -> None:
+        normalized_max = max(0, int(max_online))
+        normalized_min = min(normalized_max, max(0, int(min_online)))
+        normalized_weight = max(1, min(int(resolution_minutes), int(weight_minutes)))
+        normalized_samples = max(1, int(sample_count))
+        normalized_sum = max(0.0, float(sum_online))
+        normalized_active = min(
+            float(normalized_weight),
+            max(0.0, float(active_minutes)),
+        )
+        normalized_complete = 1 if stats_complete else 0
+        if resolution_minutes == ONE_MINUTE:
+            await connection.execute(
+                """
+                INSERT INTO trend_points(
+                    scope_id, server_id, bucket_start, bucket_minutes,
+                    max_online, min_online, sum_online, active_minutes,
+                    weight_minutes, sample_count, stats_complete
+                ) VALUES(?, ?, ?, 1, ?, ?, ?, ?, 1, ?, ?)
+                ON CONFLICT(
+                    scope_id, server_id, bucket_start, bucket_minutes
+                ) DO UPDATE SET
+                    max_online = MAX(trend_points.max_online, excluded.max_online),
+                    min_online = MIN(trend_points.min_online, excluded.min_online),
+                    sum_online = (
+                        trend_points.sum_online * trend_points.sample_count
+                        + excluded.sum_online * excluded.sample_count
+                    ) / (trend_points.sample_count + excluded.sample_count),
+                    active_minutes = (
+                        trend_points.active_minutes * trend_points.sample_count
+                        + excluded.active_minutes * excluded.sample_count
+                    ) / (trend_points.sample_count + excluded.sample_count),
+                    weight_minutes = 1,
+                    sample_count = trend_points.sample_count + excluded.sample_count,
+                    stats_complete = MIN(
+                        trend_points.stats_complete,
+                        excluded.stats_complete
+                    )
+                """,
+                (
+                    scope_id,
+                    int(server_id),
+                    int(bucket_start_ts),
+                    normalized_max,
+                    normalized_min,
+                    normalized_sum,
+                    normalized_active,
+                    normalized_samples,
+                    normalized_complete,
+                ),
+            )
+            return
+
+        await connection.execute(
+            """
+            INSERT INTO trend_points(
+                scope_id, server_id, bucket_start, bucket_minutes,
+                max_online, min_online, sum_online, active_minutes,
+                weight_minutes, sample_count, stats_complete
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(
+                scope_id, server_id, bucket_start, bucket_minutes
+            ) DO UPDATE SET
+                max_online = MAX(trend_points.max_online, excluded.max_online),
+                min_online = MIN(trend_points.min_online, excluded.min_online),
+                sum_online = CASE
+                    WHEN trend_points.weight_minutes + excluded.weight_minutes
+                        <= trend_points.bucket_minutes
+                    THEN trend_points.sum_online + excluded.sum_online
+                    ELSE (trend_points.sum_online + excluded.sum_online)
+                        * trend_points.bucket_minutes
+                        / (trend_points.weight_minutes + excluded.weight_minutes)
+                END,
+                active_minutes = CASE
+                    WHEN trend_points.weight_minutes + excluded.weight_minutes
+                        <= trend_points.bucket_minutes
+                    THEN trend_points.active_minutes + excluded.active_minutes
+                    ELSE (trend_points.active_minutes + excluded.active_minutes)
+                        * trend_points.bucket_minutes
+                        / (trend_points.weight_minutes + excluded.weight_minutes)
+                END,
+                weight_minutes = MIN(
+                    trend_points.bucket_minutes,
+                    trend_points.weight_minutes + excluded.weight_minutes
+                ),
+                sample_count = trend_points.sample_count + excluded.sample_count,
+                stats_complete = MIN(
+                    trend_points.stats_complete,
+                    excluded.stats_complete
+                )
+            """,
+            (
+                scope_id,
+                int(server_id),
+                int(bucket_start_ts),
+                int(resolution_minutes),
+                normalized_max,
+                normalized_min,
+                normalized_sum,
+                normalized_active,
+                normalized_weight,
+                normalized_samples,
+                normalized_complete,
+            ),
+        )
+
     async def _upsert_point(
         self,
         connection: aiosqlite.Connection,
@@ -1108,26 +1327,20 @@ class McDatabase:
         sample_count: int = 1,
     ) -> None:
         start = bucket_start(timestamp, resolution_minutes)
-        await connection.execute(
-            """
-            INSERT INTO trend_points(
-                scope_id, server_id, bucket_start, bucket_minutes,
-                max_online, sample_count
-            ) VALUES(?, ?, ?, ?, ?, ?)
-            ON CONFLICT(
-                scope_id, server_id, bucket_start, bucket_minutes
-            ) DO UPDATE SET
-                max_online = MAX(trend_points.max_online, excluded.max_online),
-                sample_count = trend_points.sample_count + excluded.sample_count
-            """,
-            (
-                scope_id,
-                int(server_id),
-                start,
-                resolution_minutes,
-                max(0, int(count)),
-                max(1, int(sample_count)),
-            ),
+        normalized_count = max(0, int(count))
+        await self._upsert_bucket(
+            connection,
+            scope_id=scope_id,
+            server_id=int(server_id),
+            bucket_start_ts=start,
+            resolution_minutes=resolution_minutes,
+            max_online=normalized_count,
+            min_online=normalized_count,
+            sum_online=float(normalized_count),
+            active_minutes=1.0 if normalized_count > 0 else 0.0,
+            weight_minutes=1,
+            sample_count=sample_count,
+            stats_complete=1,
         )
 
     async def record_sample(
@@ -1233,24 +1446,89 @@ class McDatabase:
     ) -> None:
         placeholders = ",".join("?" for _ in source_minutes)
         target_seconds = target_minutes * 60
-        cursor = await connection.execute(
+        await connection.execute(
             f"""
+            INSERT INTO trend_points(
+                scope_id, server_id, bucket_start, bucket_minutes,
+                max_online, min_online, sum_online, active_minutes,
+                weight_minutes, sample_count, stats_complete
+            )
             SELECT
                 scope_id,
                 server_id,
-                (bucket_start / ?) * ? AS target_start,
-                MAX(max_online) AS max_online,
-                SUM(sample_count) AS sample_count
-            FROM trend_points
-            WHERE bucket_minutes IN ({placeholders}) AND bucket_start < ?
-            GROUP BY scope_id, server_id, target_start
+                target_start,
+                target_minutes,
+                max_online,
+                min_online,
+                CASE
+                    WHEN weight_minutes <= target_minutes THEN sum_online
+                    ELSE sum_online * target_minutes / weight_minutes
+                END,
+                CASE
+                    WHEN weight_minutes <= target_minutes THEN active_minutes
+                    ELSE active_minutes * target_minutes / weight_minutes
+                END,
+                MIN(target_minutes, weight_minutes),
+                sample_count,
+                stats_complete
+            FROM (
+                SELECT
+                    scope_id,
+                    server_id,
+                    bucket_start - ((bucket_start % ? + ?) % ?) AS target_start,
+                    ? AS target_minutes,
+                    MAX(max_online) AS max_online,
+                    MIN(min_online) AS min_online,
+                    SUM(sum_online) AS sum_online,
+                    SUM(active_minutes) AS active_minutes,
+                    SUM(weight_minutes) AS weight_minutes,
+                    SUM(sample_count) AS sample_count,
+                    MIN(stats_complete) AS stats_complete
+                FROM trend_points
+                WHERE bucket_minutes IN ({placeholders}) AND bucket_start < ?
+                GROUP BY scope_id, server_id, target_start
+            )
+            WHERE true
+            ON CONFLICT(
+                scope_id, server_id, bucket_start, bucket_minutes
+            ) DO UPDATE SET
+                max_online = MAX(trend_points.max_online, excluded.max_online),
+                min_online = MIN(trend_points.min_online, excluded.min_online),
+                sum_online = CASE
+                    WHEN trend_points.weight_minutes + excluded.weight_minutes
+                        <= trend_points.bucket_minutes
+                    THEN trend_points.sum_online + excluded.sum_online
+                    ELSE (trend_points.sum_online + excluded.sum_online)
+                        * trend_points.bucket_minutes
+                        / (trend_points.weight_minutes + excluded.weight_minutes)
+                END,
+                active_minutes = CASE
+                    WHEN trend_points.weight_minutes + excluded.weight_minutes
+                        <= trend_points.bucket_minutes
+                    THEN trend_points.active_minutes + excluded.active_minutes
+                    ELSE (trend_points.active_minutes + excluded.active_minutes)
+                        * trend_points.bucket_minutes
+                        / (trend_points.weight_minutes + excluded.weight_minutes)
+                END,
+                weight_minutes = MIN(
+                    trend_points.bucket_minutes,
+                    trend_points.weight_minutes + excluded.weight_minutes
+                ),
+                sample_count = trend_points.sample_count + excluded.sample_count,
+                stats_complete = MIN(
+                    trend_points.stats_complete,
+                    excluded.stats_complete
+                )
             """,
-            (target_seconds, target_seconds, *source_minutes, before),
+            (
+                target_seconds,
+                target_seconds,
+                target_seconds,
+                target_minutes,
+                *source_minutes,
+                before,
+            ),
         )
-        rows = await cursor.fetchall()
-        if not rows:
-            return
-
         await connection.execute(
             f"""
             DELETE FROM trend_points
@@ -1258,38 +1536,34 @@ class McDatabase:
             """,
             (*source_minutes, before),
         )
-        for row in rows:
-            await self._upsert_point(
-                connection,
-                scope_id=row["scope_id"],
-                server_id=int(row["server_id"]),
-                timestamp=int(row["target_start"]),
-                count=int(row["max_online"]),
-                resolution_minutes=target_minutes,
-                sample_count=int(row["sample_count"]),
-            )
 
     async def compact(self, *, now: int | None = None) -> None:
         timestamp = int(now if now is not None else time.time())
-        ten_cutoff = bucket_start(timestamp - DAY_SECONDS, TEN_MINUTES)
-        thirty_cutoff = bucket_start(timestamp - WEEK_SECONDS, THIRTY_MINUTES)
+        five_cutoff = bucket_start(timestamp - TWO_DAYS_SECONDS, FIVE_MINUTES)
+        fifteen_cutoff = bucket_start(timestamp - WEEK_SECONDS, FIFTEEN_MINUTES)
         sixty_cutoff = bucket_start(timestamp - MONTH_SECONDS, SIXTY_MINUTES)
         async with self._transaction() as connection:
             await self._rollup(
                 connection,
                 source_minutes=(ONE_MINUTE,),
-                target_minutes=TEN_MINUTES,
-                before=ten_cutoff,
+                target_minutes=FIVE_MINUTES,
+                before=five_cutoff,
             )
             await self._rollup(
                 connection,
-                source_minutes=(ONE_MINUTE, TEN_MINUTES),
-                target_minutes=THIRTY_MINUTES,
-                before=thirty_cutoff,
+                source_minutes=(ONE_MINUTE, FIVE_MINUTES),
+                target_minutes=FIFTEEN_MINUTES,
+                before=fifteen_cutoff,
             )
             await self._rollup(
                 connection,
-                source_minutes=(ONE_MINUTE, TEN_MINUTES, THIRTY_MINUTES),
+                source_minutes=(
+                    ONE_MINUTE,
+                    FIVE_MINUTES,
+                    TEN_MINUTES,
+                    FIFTEEN_MINUTES,
+                    THIRTY_MINUTES,
+                ),
                 target_minutes=SIXTY_MINUTES,
                 before=sixty_cutoff,
             )
@@ -1297,6 +1571,9 @@ class McDatabase:
                 "INSERT OR REPLACE INTO meta(key, value) VALUES('last_compaction_at', ?)",
                 (str(timestamp),),
             )
+        async with self._operation_lock:
+            if self._connection is not None:
+                await self._connection.execute("PRAGMA optimize")
 
     async def get_meta(self, key: str) -> str | None:
         async with self._operation_lock:
@@ -1316,6 +1593,7 @@ class McDatabase:
         *,
         margin_seconds: int = 60 * 60,
         interval_seconds: int | None = None,
+        timezone_offset_seconds: int = SHANGHAI_OFFSET_SECONDS,
     ) -> list[TrendPoint]:
         if interval_seconds is not None and int(interval_seconds) < 60:
             raise ValueError("趋势聚合间隔不能小于 60 秒")
@@ -1326,7 +1604,14 @@ class McDatabase:
                     """
                     SELECT
                         bucket_start + bucket_minutes * 30 AS point_timestamp,
-                        bucket_minutes, max_online, sample_count
+                        bucket_minutes,
+                        max_online,
+                        min_online,
+                        sum_online,
+                        active_minutes,
+                        weight_minutes,
+                        sample_count,
+                        stats_complete
                     FROM trend_points
                     WHERE scope_id = ? AND server_id = ?
                       AND bucket_start >= ? AND bucket_start <= ?
@@ -1341,6 +1626,7 @@ class McDatabase:
                 )
             else:
                 interval = int(interval_seconds)
+                offset = int(timezone_offset_seconds)
                 cursor = await self.connection.execute(
                     """
                     WITH source AS (
@@ -1348,7 +1634,12 @@ class McDatabase:
                             bucket_start + bucket_minutes * 30 AS midpoint,
                             bucket_minutes,
                             max_online,
-                            sample_count
+                            min_online,
+                            sum_online,
+                            active_minutes,
+                            weight_minutes,
+                            sample_count,
+                            stats_complete
                         FROM trend_points
                         WHERE scope_id = ? AND server_id = ?
                           AND bucket_start >= ?
@@ -1356,10 +1647,16 @@ class McDatabase:
                           AND bucket_start + bucket_minutes * 60 >= ?
                     ), aggregated AS (
                         SELECT
-                            CAST(midpoint / ? AS INTEGER) * ? AS display_start,
+                            ((midpoint + ?) - ((((midpoint + ?) % ?) + ?) % ?)) - ?
+                                AS display_start,
                             MAX(bucket_minutes) AS source_minutes,
                             MAX(max_online) AS max_online,
-                            SUM(sample_count) AS sample_count
+                            MIN(min_online) AS min_online,
+                            SUM(sum_online) AS sum_online,
+                            SUM(active_minutes) AS active_minutes,
+                            SUM(weight_minutes) AS weight_minutes,
+                            SUM(sample_count) AS sample_count,
+                            MIN(stats_complete) AS stats_complete
                         FROM source
                         GROUP BY display_start
                     )
@@ -1367,7 +1664,12 @@ class McDatabase:
                         display_start + ? AS point_timestamp,
                         source_minutes AS bucket_minutes,
                         max_online,
-                        sample_count
+                        min_online,
+                        sum_online,
+                        active_minutes,
+                        weight_minutes,
+                        sample_count,
+                        stats_complete
                     FROM aggregated
                     ORDER BY display_start
                     """,
@@ -1377,8 +1679,12 @@ class McDatabase:
                         int(start_time) - SIXTY_MINUTES * 60,
                         int(end_time),
                         int(start_time),
+                        offset,
+                        offset,
                         interval,
                         interval,
+                        interval,
+                        offset,
                         interval // 2,
                     ),
                 )
@@ -1388,18 +1694,33 @@ class McDatabase:
             if interval_seconds is not None
             else 0
         )
-        return [
-            TrendPoint(
-                timestamp=int(row["point_timestamp"]),
-                count=int(row["max_online"]),
-                resolution_minutes=max(
-                    display_minutes,
-                    int(row["bucket_minutes"]),
-                ),
-                sample_count=int(row["sample_count"]),
+        points: list[TrendPoint] = []
+        for row in rows:
+            complete = bool(int(row["stats_complete"]))
+            weight = max(1, int(row["weight_minutes"]))
+            avg_count = float(row["sum_online"]) / weight if complete else None
+            active_minutes = (
+                min(float(weight), max(0.0, float(row["active_minutes"])))
+                if complete
+                else None
             )
-            for row in rows
-        ]
+            points.append(
+                TrendPoint(
+                    timestamp=int(row["point_timestamp"]),
+                    count=int(row["max_online"]),
+                    resolution_minutes=max(
+                        display_minutes,
+                        int(row["bucket_minutes"]),
+                    ),
+                    sample_count=int(row["sample_count"]),
+                    min_count=int(row["min_online"]) if complete else None,
+                    avg_count=avg_count,
+                    active_minutes=active_minutes,
+                    weight_minutes=weight,
+                    stats_complete=complete,
+                )
+            )
+        return points
 
     async def get_trend_gaps(
         self,
