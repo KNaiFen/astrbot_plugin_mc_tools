@@ -8,7 +8,7 @@
 
 ## 当前状态
 
-- 当前插件版本：`v2.10.0`。
+- 当前插件版本：`v2.11.0`。
 - SQLite schema：`6`。
 - 项目当前未声明所属 Git 仓库地址；`metadata.yaml` 的 `repo` 保持为空，避免关联旧项目更新。
 - 数据目录：`data/plugin_data/astrbot_mcgetter/`。
