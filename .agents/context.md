@@ -8,7 +8,7 @@
 
 ## 当前状态
 
-- 当前插件版本：`v2.12.0`。
+- 当前插件版本：`v2.12.1`。
 - SQLite schema：`7`。
 - 正式 Git 仓库：`https://github.com/KNaiFen/astrbot_plugin_mc_tools`（已同步写入 `metadata.yaml` 的 `repo` 字段）；采用双分支策略：`dev` 保存完整开发历史、文档、测试、CI 与 `.agents/` 记忆，`main` 为纯净发布分支，仅保留插件运行代码、资源、许可证与用户文档（不含 `docs/`、`AGENTS.md`、`.agents/`、`tests/` 等开发资料）。
 - 数据目录：`data/plugin_data/astrbot_mcgetter/`。
