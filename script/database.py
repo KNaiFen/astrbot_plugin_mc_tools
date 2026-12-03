@@ -19,7 +19,7 @@ import aiosqlite
 logger = logging.getLogger("astrbot")
 
 DATABASE_FILENAME = "mcgetter.sqlite3"
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 MAX_SERVERS_PER_SCOPE = 50
 ONE_MINUTE = 1
 FIVE_MINUTES = 5
@@ -77,6 +77,22 @@ _TREND_GAPS_SCHEMA = """
     ) WITHOUT ROWID
 """
 
+_SERVERS_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS servers (
+        scope_id TEXT NOT NULL,
+        server_id INTEGER NOT NULL CHECK (server_id > 0),
+        name TEXT NOT NULL,
+        host TEXT NOT NULL,
+        created_time INTEGER NOT NULL,
+        last_success_time INTEGER,
+        last_failed_time INTEGER,
+        failed_count INTEGER NOT NULL DEFAULT 0 CHECK (failed_count >= 0),
+        deleted_time INTEGER,
+        PRIMARY KEY (scope_id, server_id),
+        FOREIGN KEY (scope_id) REFERENCES scopes(scope_id) ON DELETE CASCADE
+    ) WITHOUT ROWID
+"""
+
 _CORE_SCHEMA_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS meta (
@@ -91,29 +107,21 @@ _CORE_SCHEMA_STATEMENTS = (
         last_cleanup INTEGER
     ) WITHOUT ROWID
     """,
-    """
-    CREATE TABLE IF NOT EXISTS servers (
-        scope_id TEXT NOT NULL,
-        server_id INTEGER NOT NULL CHECK (server_id > 0),
-        name TEXT NOT NULL,
-        host TEXT NOT NULL,
-        created_time INTEGER NOT NULL,
-        last_success_time INTEGER,
-        last_failed_time INTEGER,
-        failed_count INTEGER NOT NULL DEFAULT 0 CHECK (failed_count >= 0),
-        PRIMARY KEY (scope_id, server_id),
-        UNIQUE (scope_id, name),
-        FOREIGN KEY (scope_id) REFERENCES scopes(scope_id) ON DELETE CASCADE
-    ) WITHOUT ROWID
-    """,
+    _SERVERS_SCHEMA,
     _TREND_POINTS_SCHEMA,
     _TREND_GAPS_SCHEMA,
 )
 
 _SCHEMA_INDEX_STATEMENTS = (
     """
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_servers_scope_host
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_servers_active_scope_name
+    ON servers(scope_id, name)
+    WHERE deleted_time IS NULL
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_servers_active_scope_host
     ON servers(scope_id, host)
+    WHERE deleted_time IS NULL
     """,
     """
     CREATE INDEX IF NOT EXISTS idx_trend_rollup
@@ -129,6 +137,21 @@ _SCHEMA_INDEX_STATEMENTS = (
 
 class LegacyMigrationError(RuntimeError):
     """旧 JSON 无法完整迁移时抛出。"""
+
+
+class AmbiguousPurgeTargetError(ValueError):
+    """按名称彻底删除时命中多个已删除服务器。"""
+
+    def __init__(
+        self,
+        identifier: str,
+        matches: Sequence[dict[str, Any]],
+    ) -> None:
+        self.identifier = str(identifier)
+        self.matches = list(matches)
+        super().__init__(
+            f"找到多个名为 {self.identifier} 的已删除服务器，请改用 ID 彻底删除"
+        )
 
 
 @dataclass(frozen=True)
@@ -168,6 +191,7 @@ def resolution_for_timestamp(timestamp: int, now: int) -> int:
 
 
 def _server_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
+    deleted_time = row["deleted_time"] if "deleted_time" in row.keys() else None
     return {
         "id": int(row["server_id"]),
         "name": row["name"],
@@ -176,6 +200,7 @@ def _server_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
         "last_success_time": row["last_success_time"],
         "last_failed_time": row["last_failed_time"],
         "failed_count": int(row["failed_count"]),
+        "deleted_time": int(deleted_time) if deleted_time is not None else None,
     }
 
 
@@ -533,6 +558,11 @@ class McDatabase:
                     f"数据库版本 {current_version} 高于插件支持版本 {SCHEMA_VERSION}"
                 )
 
+            rebuilding_servers = 0 < current_version < 7
+            if rebuilding_servers:
+                # SQLite 重建被外键引用的表前必须在事务外关闭 foreign_keys，避免 DROP 触发级联删除趋势数据
+                await connection.execute("PRAGMA foreign_keys = OFF")
+
             await connection.execute("BEGIN IMMEDIATE")
             try:
                 for statement in _CORE_SCHEMA_STATEMENTS:
@@ -632,8 +662,79 @@ class McDatabase:
                             """
                         )
                         await connection.execute("DROP TABLE trend_points_legacy")
+                if current_version < 7:
+                    await connection.execute(
+                        "DROP INDEX IF EXISTS idx_servers_scope_host"
+                    )
+                    cursor = await connection.execute(
+                        "PRAGMA table_info('servers')"
+                    )
+                    server_columns = {row["name"] for row in await cursor.fetchall()}
+                    cursor = await connection.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'servers'"
+                    )
+                    ddl_row = await cursor.fetchone()
+                    table_sql = str(ddl_row["sql"] or "") if ddl_row is not None else ""
+                    needs_servers_rebuild = (
+                        "deleted_time" not in server_columns
+                        or "UNIQUE" in table_sql.upper()
+                    )
+                    if needs_servers_rebuild:
+                        await connection.execute(
+                            "DROP INDEX IF EXISTS idx_servers_active_scope_name"
+                        )
+                        await connection.execute(
+                            "DROP INDEX IF EXISTS idx_servers_active_scope_host"
+                        )
+                        await connection.execute(
+                            """
+                            CREATE TABLE servers_v7 (
+                                scope_id TEXT NOT NULL,
+                                server_id INTEGER NOT NULL CHECK (server_id > 0),
+                                name TEXT NOT NULL,
+                                host TEXT NOT NULL,
+                                created_time INTEGER NOT NULL,
+                                last_success_time INTEGER,
+                                last_failed_time INTEGER,
+                                failed_count INTEGER NOT NULL DEFAULT 0 CHECK (failed_count >= 0),
+                                deleted_time INTEGER,
+                                PRIMARY KEY (scope_id, server_id),
+                                FOREIGN KEY (scope_id) REFERENCES scopes(scope_id) ON DELETE CASCADE
+                            ) WITHOUT ROWID
+                            """
+                        )
+                        deleted_expr = (
+                            "deleted_time"
+                            if "deleted_time" in server_columns
+                            else "NULL"
+                        )
+                        await connection.execute(
+                            f"""
+                            INSERT INTO servers_v7(
+                                scope_id, server_id, name, host, created_time,
+                                last_success_time, last_failed_time, failed_count,
+                                deleted_time
+                            )
+                            SELECT
+                                scope_id, server_id, name, host, created_time,
+                                last_success_time, last_failed_time, failed_count,
+                                {deleted_expr}
+                            FROM servers
+                            """
+                        )
+                        await connection.execute("DROP TABLE servers")
+                        await connection.execute(
+                            "ALTER TABLE servers_v7 RENAME TO servers"
+                        )
                 for statement in _SCHEMA_INDEX_STATEMENTS:
                     await connection.execute(statement)
+                if rebuilding_servers:
+                    cursor = await connection.execute("PRAGMA foreign_key_check")
+                    violations = await cursor.fetchall()
+                    if violations:
+                        raise RuntimeError(
+                            f"schema v7 升级外键校验失败: {len(violations)} 条违例"
+                        )
                 await connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 await connection.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
@@ -643,6 +744,9 @@ class McDatabase:
             except BaseException:
                 await asyncio.shield(connection.rollback())
                 raise
+            finally:
+                if rebuilding_servers:
+                    await connection.execute("PRAGMA foreign_keys = ON")
         except BaseException:
             self._connection = None
             if connection is not None:
@@ -834,10 +938,12 @@ class McDatabase:
                 """
                 INSERT INTO servers(
                     scope_id, server_id, name, host, created_time,
-                    last_success_time, last_failed_time, failed_count
+                    last_success_time, last_failed_time, failed_count,
+                    deleted_time
                 )
                 SELECT ?, server_id, name, host, created_time,
-                       last_success_time, last_failed_time, failed_count
+                       last_success_time, last_failed_time, failed_count,
+                       deleted_time
                 FROM servers
                 WHERE scope_id = ?
                 """,
@@ -881,19 +987,34 @@ class McDatabase:
             )
         return True
 
-    async def get_all_servers(self, scope_id: str) -> dict[str, dict[str, Any]]:
-        async with self._operation_lock:
-            cursor = await self.connection.execute(
-                "SELECT * FROM servers WHERE scope_id = ? ORDER BY server_id",
-                (scope_id,),
+    async def get_all_servers(
+        self,
+        scope_id: str,
+        *,
+        include_deleted: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        query = (
+            "SELECT * FROM servers WHERE scope_id = ? ORDER BY server_id"
+            if include_deleted
+            else (
+                "SELECT * FROM servers "
+                "WHERE scope_id = ? AND deleted_time IS NULL "
+                "ORDER BY server_id"
             )
+        )
+        async with self._operation_lock:
+            cursor = await self.connection.execute(query, (scope_id,))
             rows = await cursor.fetchall()
         return {str(row["server_id"]): _server_to_dict(row) for row in rows}
 
     async def get_all_server_targets(self) -> list[dict[str, Any]]:
         async with self._operation_lock:
             cursor = await self.connection.execute(
-                "SELECT * FROM servers ORDER BY scope_id, server_id"
+                """
+                SELECT * FROM servers
+                WHERE deleted_time IS NULL
+                ORDER BY scope_id, server_id
+                """
             )
             rows = await cursor.fetchall()
         return [
@@ -904,7 +1025,11 @@ class McDatabase:
     async def get_server_count(self, scope_id: str) -> int:
         async with self._operation_lock:
             cursor = await self.connection.execute(
-                "SELECT COUNT(*) AS count FROM servers WHERE scope_id = ?",
+                """
+                SELECT COUNT(*) AS count
+                FROM servers
+                WHERE scope_id = ? AND deleted_time IS NULL
+                """,
                 (scope_id,),
             )
             row = await cursor.fetchone()
@@ -915,11 +1040,14 @@ class McDatabase:
         connection: aiosqlite.Connection,
         scope_id: str,
         identifier: str,
+        *,
+        include_deleted: bool = False,
     ) -> aiosqlite.Row | None:
         identifier = str(identifier)
+        deleted_filter = "" if include_deleted else " AND deleted_time IS NULL"
         if identifier.isdigit():
             cursor = await connection.execute(
-                "SELECT * FROM servers WHERE scope_id = ? AND server_id = ?",
+                f"SELECT * FROM servers WHERE scope_id = ? AND server_id = ?{deleted_filter}",
                 (scope_id, int(identifier)),
             )
             row = await cursor.fetchone()
@@ -927,7 +1055,20 @@ class McDatabase:
                 return row
 
         cursor = await connection.execute(
-            "SELECT * FROM servers WHERE scope_id = ? AND name = ?",
+            "SELECT * FROM servers WHERE scope_id = ? AND name = ? AND deleted_time IS NULL",
+            (scope_id, identifier),
+        )
+        row = await cursor.fetchone()
+        if row is not None or not include_deleted:
+            return row
+
+        cursor = await connection.execute(
+            """
+            SELECT * FROM servers
+            WHERE scope_id = ? AND name = ? AND deleted_time IS NOT NULL
+            ORDER BY server_id DESC
+            LIMIT 1
+            """,
             (scope_id, identifier),
         )
         return await cursor.fetchone()
@@ -936,12 +1077,15 @@ class McDatabase:
         self,
         scope_id: str,
         identifier: str,
+        *,
+        include_deleted: bool = False,
     ) -> dict[str, Any] | None:
         async with self._operation_lock:
             row = await self._get_server_row(
                 self.connection,
                 scope_id,
                 str(identifier),
+                include_deleted=include_deleted,
             )
         return _server_to_dict(row) if row is not None else None
 
@@ -952,7 +1096,11 @@ class McDatabase:
     ) -> dict[str, Any] | None:
         async with self._operation_lock:
             cursor = await self.connection.execute(
-                "SELECT * FROM servers WHERE scope_id = ? AND host = ? LIMIT 1",
+                """
+                SELECT * FROM servers
+                WHERE scope_id = ? AND host = ? AND deleted_time IS NULL
+                LIMIT 1
+                """,
                 (scope_id, host),
             )
             row = await cursor.fetchone()
@@ -965,7 +1113,11 @@ class McDatabase:
             async with self._transaction() as connection:
                 await self._ensure_scope(connection, scope_id)
                 cursor = await connection.execute(
-                    "SELECT COUNT(*) AS count FROM servers WHERE scope_id = ?",
+                    """
+                    SELECT COUNT(*) AS count
+                    FROM servers
+                    WHERE scope_id = ? AND deleted_time IS NULL
+                    """,
                     (scope_id,),
                 )
                 if int((await cursor.fetchone())["count"]) >= MAX_SERVERS_PER_SCOPE:
@@ -980,8 +1132,8 @@ class McDatabase:
                     """
                     INSERT INTO servers(
                         scope_id, server_id, name, host, created_time,
-                        last_success_time, failed_count
-                    ) VALUES(?, ?, ?, ?, ?, ?, 0)
+                        last_success_time, failed_count, deleted_time
+                    ) VALUES(?, ?, ?, ?, ?, ?, 0, NULL)
                     """,
                     (scope_id, server_id, name, host, now, now),
                 )
@@ -997,9 +1149,91 @@ class McDatabase:
             return None
         return created
 
-    async def delete_server(self, scope_id: str, identifier: str) -> dict[str, Any] | None:
+    async def delete_server(
+        self,
+        scope_id: str,
+        identifier: str,
+        *,
+        now: int | None = None,
+    ) -> dict[str, Any] | None:
+        """软删除（归档）服务器：停止采样与默认展示，保留 ID 与历史趋势/故障记录。"""
+        deleted_at = int(now if now is not None else time.time())
         async with self._transaction() as connection:
             row = await self._get_server_row(connection, scope_id, identifier)
+            if row is None:
+                return None
+            server_id = int(row["server_id"])
+            cursor = await connection.execute(
+                """
+                UPDATE servers
+                SET deleted_time = ?
+                WHERE scope_id = ? AND server_id = ? AND deleted_time IS NULL
+                """,
+                (deleted_at, scope_id, server_id),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("删除服务器时记录数量异常")
+            await connection.execute(
+                """
+                UPDATE trend_gaps
+                SET gap_end = MAX(?, last_failure_time)
+                WHERE scope_id = ? AND server_id = ? AND gap_end IS NULL
+                """,
+                (deleted_at, scope_id, server_id),
+            )
+            updated_row = await self._get_server_row(
+                connection,
+                scope_id,
+                str(server_id),
+                include_deleted=True,
+            )
+            if updated_row is None:
+                raise RuntimeError("软删除服务器后无法读取记录")
+            return _server_to_dict(updated_row)
+
+    async def purge_server(
+        self,
+        scope_id: str,
+        identifier: str,
+    ) -> dict[str, Any] | None:
+        """彻底删除（真删除）服务器并级联清除其全部趋势与故障历史，不回收 ID。"""
+        normalized = str(identifier).strip()
+        if not normalized:
+            return None
+        async with self._transaction() as connection:
+            row: aiosqlite.Row | None = None
+            if normalized.isdigit():
+                cursor = await connection.execute(
+                    "SELECT * FROM servers WHERE scope_id = ? AND server_id = ?",
+                    (scope_id, int(normalized)),
+                )
+                row = await cursor.fetchone()
+            else:
+                cursor = await connection.execute(
+                    """
+                    SELECT * FROM servers
+                    WHERE scope_id = ? AND name = ? AND deleted_time IS NULL
+                    """,
+                    (scope_id, normalized),
+                )
+                row = await cursor.fetchone()
+                if row is None:
+                    cursor = await connection.execute(
+                        """
+                        SELECT * FROM servers
+                        WHERE scope_id = ? AND name = ? AND deleted_time IS NOT NULL
+                        ORDER BY server_id
+                        """,
+                        (scope_id, normalized),
+                    )
+                    archived_rows = await cursor.fetchall()
+                    if len(archived_rows) > 1:
+                        raise AmbiguousPurgeTargetError(
+                            normalized,
+                            [_server_to_dict(item) for item in archived_rows],
+                        )
+                    if len(archived_rows) == 1:
+                        row = archived_rows[0]
             if row is None:
                 return None
             server = _server_to_dict(row)
@@ -1008,7 +1242,7 @@ class McDatabase:
                 (scope_id, int(server["id"])),
             )
             if cursor.rowcount != 1:
-                raise RuntimeError("删除服务器时记录数量异常")
+                raise RuntimeError("彻底删除服务器时记录数量异常")
         return server
 
     async def update_server(
@@ -1388,7 +1622,7 @@ class McDatabase:
                         """
                         UPDATE servers
                         SET last_failed_time = ?, failed_count = failed_count + 1
-                        WHERE scope_id = ? AND server_id = ?
+                        WHERE scope_id = ? AND server_id = ? AND deleted_time IS NULL
                         """,
                         (recorded_at, scope_id, int(server_id)),
                     )
@@ -1411,7 +1645,7 @@ class McDatabase:
                     """
                     UPDATE servers
                     SET last_success_time = ?, failed_count = 0
-                    WHERE scope_id = ? AND server_id = ?
+                    WHERE scope_id = ? AND server_id = ? AND deleted_time IS NULL
                     """,
                     (recorded_at, scope_id, int(server_id)),
                 )
@@ -1778,21 +2012,38 @@ class McDatabase:
                         ), 0)
                     ) AS effective_last_success
                 FROM servers s
-                WHERE s.scope_id = ?
+                WHERE s.scope_id = ? AND s.deleted_time IS NULL
                 """,
                 (scope_id,),
             )
             rows = await cursor.fetchall()
             stale = [row for row in rows if int(row["effective_last_success"]) < cutoff]
+            cleaned: list[dict[str, Any]] = []
             for row in stale:
+                server_id = int(row["server_id"])
                 await connection.execute(
-                    "DELETE FROM servers WHERE scope_id = ? AND server_id = ?",
-                    (scope_id, int(row["server_id"])),
+                    """
+                    UPDATE servers
+                    SET deleted_time = ?
+                    WHERE scope_id = ? AND server_id = ? AND deleted_time IS NULL
+                    """,
+                    (timestamp, scope_id, server_id),
                 )
+                await connection.execute(
+                    """
+                    UPDATE trend_gaps
+                    SET gap_end = MAX(?, last_failure_time)
+                    WHERE scope_id = ? AND server_id = ? AND gap_end IS NULL
+                    """,
+                    (timestamp, scope_id, server_id),
+                )
+                entry = _server_to_dict(row)
+                entry["deleted_time"] = timestamp
+                cleaned.append(entry)
             if stale:
                 await connection.execute(
                     "UPDATE scopes SET last_cleanup = ? WHERE scope_id = ?",
                     (timestamp, scope_id),
                 )
 
-        return [_server_to_dict(row) for row in stale]
+        return cleaned

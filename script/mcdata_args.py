@@ -8,7 +8,8 @@ from typing import Any, Mapping
 HOUR_SECONDS = 60 * 60
 DAY_SECONDS = 24 * HOUR_SECONDS
 DEFAULT_DURATION_SECONDS = 24 * HOUR_SECONDS
-MAX_DURATION_SECONDS = 365 * DAY_SECONDS
+MAX_DURATION_DAYS = 3650
+MAX_DURATION_SECONDS = MAX_DURATION_DAYS * DAY_SECONDS
 
 _DURATION_PATTERN = re.compile(r"^(\d+)([hHdD]?)$")
 
@@ -52,7 +53,7 @@ def parse_duration(value: str | int | None) -> DurationRange:
     unit = (match.group(2) or "h").lower()
     seconds = amount * (DAY_SECONDS if unit == "d" else HOUR_SECONDS)
     if seconds > MAX_DURATION_SECONDS:
-        raise RangeParseError("时间范围不能超过 365 天。")
+        raise RangeParseError(f"时间范围不能超过 {MAX_DURATION_DAYS} 天。")
     return DurationRange(amount, unit, seconds)
 
 

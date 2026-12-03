@@ -15,7 +15,11 @@ from astrbot.api.event import (
 )
 from astrbot.api.star import Context, Star, StarTools
 
-from .script.database import MAX_SERVERS_PER_SCOPE, McDatabase
+from .script.database import (
+    MAX_SERVERS_PER_SCOPE,
+    AmbiguousPurgeTargetError,
+    McDatabase,
+)
 from .script.get_server_info import get_server_status
 from .script.group_sharing import (
     GroupSharingResolver,
@@ -64,6 +68,7 @@ MAX_PLAYER_NAMES = 50
 MAX_PLAYER_TEXT_LENGTH = 1500
 MAX_RCON_RESPONSE_TEXT_LENGTH = 3000
 MAX_RCON_LIST_TEXT_LENGTH = 3000
+MAX_SERVER_IDS_TEXT_LENGTH = 3000
 
 HELP_INFO = """
 Minecraft 服务器查询帮助
@@ -77,17 +82,22 @@ Minecraft 服务器查询帮助
   不带参数：查询服务器当前在线人数，每次最多显示 50 台。
   带参数：查询唯一匹配的单服，并按服务器支持情况显示玩家名称。
   名称片段匹配多台时拒绝查询，请改用完整名称或 ID。
-  非绑定子群的无参数查询还会清理 10 天没有成功记录的服务器。
+  非绑定子群的无参数查询还会软删除 10 天没有成功记录的服务器。
 
 /mclist
-  列出服务器 ID、名称和地址，每次最多显示 50 台。
+  列出服务器 ID、名称和地址，每次最多显示 50 台（不含已删除服务器）。
   绑定子群读取其 Q 群的服务器配置。
 
+/mcids
+  列出全部服务器 ID 与状态（含已删除归档，供 /mcdata 按 ID 查历史）。
+  绑定子群读取其 Q 群的服务器数据。
+
 /mcdata [服务器名称片段或 ID] [时间范围=24h]
-  时间范围为正整数加 h 或 d，不写单位时为小时，最长 365 天。
+  时间范围为正整数加 h 或 d，不写单位时为小时，最长 3650 天。
   示例：/mcdata 7d 查询全服 7 天；/mcdata 9 7d 查询 ID 9。
   单个纯数字命中服务器 ID 时查询该服，否则作为全服小时数。
-  全服模式只返回有历史数据的服务器，每次最多生成 8 张图片。
+  全服模式只返回在用且有历史数据的服务器，每次最多生成 8 张图片。
+  已删除服务器不在全服模式显示，可按 ID 查询（时间范围截至删除时刻倒查）。
   名称片段匹配多台时拒绝查询，请改用完整名称或 ID。
 
 管理员查询命令（绑定子群可用）
@@ -116,13 +126,18 @@ Minecraft 服务器查询帮助
   私网访问保护、重复地址或每个会话最多 50 台的限制。
 
 /mcdel 完整服务器名称或 ID
-  删除精确匹配的服务器，并级联删除其趋势和故障历史。
+  软删除精确匹配的服务器：从 /mc、/mclist 和全服 /mcdata 中隐藏并停止采样，
+  保留其 ID、趋势和故障历史（可按 ID 查询截至删除时的历史趋势）。
+
+/mcpurge 服务器 ID 或完整名称
+  彻底删除（真删除）服务器并级联清除其全部趋势和故障历史，不可恢复，ID 不回收。
+  可删除在用或已归档服务器；多个已删除服务器重名时请指定 ID。
 
 /mcup 完整服务器名称或 ID 新名称 [新地址]
   更新名称，并可同时更新地址；只改地址时请把当前名称填作新名称。
 
 /mccleanup
-  删除 10 天没有成功查询记录的服务器及其历史数据。
+  软删除 10 天没有成功查询记录的服务器并保留历史数据（可用 /mcpurge 彻底清除）。
 
 WebUI 群额外功能配置
   “绑定子群”可以留空；绑定后子群只读使用 Q 群的服务器数据。
@@ -857,6 +872,8 @@ class MyPlugin(Star):
             deleted_servers = []
             if not access.is_child:
                 deleted_servers = await self.database.cleanup_stale_servers(scope_id)
+                for server in deleted_servers:
+                    self._clear_notification_baseline(scope_id, int(server["id"]))
             yield event.plain_result("\n".join(status_lines))
             if deleted_servers:
                 yield event.plain_result(self._format_cleanup_message(deleted_servers))
@@ -937,6 +954,11 @@ class MyPlugin(Star):
             logger.exception("执行 mcadd 命令时出错: %s", exc)
             yield event.plain_result("添加服务器时发生错误")
 
+    def _clear_notification_baseline(self, scope_id: str, server_id: int) -> None:
+        states = getattr(self, "_player_notification_states", None)
+        if isinstance(states, dict):
+            states.pop((str(scope_id), int(server_id)), None)
+
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("mcdel")
     async def mcdel(
@@ -952,19 +974,77 @@ class MyPlugin(Star):
                 )
                 return
 
+            scope_id = await self._scope_id(event)
             deleted = await self.database.delete_server(
-                await self._scope_id(event),
+                scope_id,
                 str(identifier),
             )
             if deleted:
+                self._clear_notification_baseline(scope_id, int(deleted["id"]))
                 yield event.plain_result(
-                    f"成功删除服务器 {deleted['name']} (ID: {deleted['id']})"
+                    f"成功删除服务器 {deleted['name']} (ID: {deleted['id']})，"
+                    f"历史趋势已保留（可用 /mcdata {deleted['id']} <时间范围> 查看，"
+                    f"或用 /mcpurge {deleted['id']} 彻底清除）"
                 )
             else:
                 yield event.plain_result(f"无法删除 {identifier}，请检查是否存在")
         except Exception as exc:
             logger.exception("执行 mcdel 命令时出错: %s", exc)
             yield event.plain_result("删除服务器时发生错误")
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("mcpurge")
+    async def mcpurge(
+        self,
+        event: AstrMessageEvent,
+        identifier: str,
+    ) -> MessageEventResult:
+        """彻底删除（真删除）服务器及其全部历史趋势与故障记录。"""
+        try:
+            main_group_id = self._child_main_group(event)
+            if main_group_id is not None:
+                yield event.plain_result(
+                    self._child_readonly_message(main_group_id)
+                )
+                return
+
+            scope_id = await self._scope_id(event)
+            try:
+                purged = await self.database.purge_server(
+                    scope_id,
+                    str(identifier),
+                )
+            except AmbiguousPurgeTargetError as exc:
+                lines = [
+                    f"找到多个名为 {exc.identifier} 的已删除服务器，请改用 /mcpurge <ID> 彻底删除："
+                ]
+                for item in exc.matches[:10]:
+                    deleted_at = item.get("deleted_time")
+                    time_text = (
+                        datetime.fromtimestamp(int(deleted_at), SHANGHAI_TZ).strftime(
+                            "%Y-%m-%d %H:%M"
+                        )
+                        if deleted_at
+                        else "未知时间"
+                    )
+                    lines.append(f"- [{item['id']}]{item['name']}（已删除 {time_text}）")
+                if len(exc.matches) > 10:
+                    lines.append(f"另有 {len(exc.matches) - 10} 台未显示")
+                yield event.plain_result("\n".join(lines))
+                return
+
+            if purged:
+                self._clear_notification_baseline(scope_id, int(purged["id"]))
+                yield event.plain_result(
+                    f"已彻底删除服务器 {purged['name']} (ID: {purged['id']}) 及其全部历史数据"
+                )
+            else:
+                yield event.plain_result(
+                    f"无法彻底删除 {identifier}，请检查服务器 ID 或名称是否存在"
+                )
+        except Exception as exc:
+            logger.exception("执行 mcpurge 命令时出错: %s", exc)
+            yield event.plain_result("彻底删除服务器时发生错误")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("mcget")
@@ -1264,6 +1344,51 @@ class MyPlugin(Star):
             logger.exception("执行 mclist 命令时出错: %s", exc)
             yield event.plain_result("获取服务器列表时发生错误")
 
+    @filter.command("mcids")
+    async def mcids(self, event: AstrMessageEvent) -> MessageEventResult:
+        """列出当前会话（或主群）全部服务器 ID，包含已删除归档服务器。"""
+        try:
+            access = await self._scope_access(event)
+            servers = await self.database.get_all_servers(
+                access.data_scope_id,
+                include_deleted=True,
+            )
+            if not servers:
+                if access.is_child:
+                    yield event.plain_result(self._empty_scope_message(access))
+                else:
+                    yield event.plain_result("没有保存的服务器")
+                return
+            yield event.plain_result(self._format_all_server_ids(servers))
+        except Exception as exc:
+            logger.exception("执行 mcids 命令时出错: %s", exc)
+            yield event.plain_result("获取全部服务器 ID 时发生错误")
+
+    @staticmethod
+    def _format_all_server_ids(servers: Dict[str, Dict[str, Any]]) -> str:
+        items = list(servers.values())
+        active_count = sum(1 for item in items if item.get("deleted_time") is None)
+        deleted_count = len(items) - active_count
+        lines = [
+            f"全部服务器 ID（共 {len(items)} 台，在用 {active_count} 台，已删除 {deleted_count} 台）："
+        ]
+        for index, server in enumerate(items):
+            deleted_time = server.get("deleted_time")
+            if deleted_time is not None:
+                deleted_text = datetime.fromtimestamp(
+                    int(deleted_time),
+                    SHANGHAI_TZ,
+                ).strftime("%Y-%m-%d %H:%M")
+                line = f"[{server['id']}]{server['name']} - 已删除（{deleted_text}）"
+            else:
+                line = f"[{server['id']}]{server['name']} - 在用"
+            if len("\n".join([*lines, line])) > MAX_SERVER_IDS_TEXT_LENGTH:
+                remaining = len(items) - index
+                lines.append(f"另有 {remaining} 台服务器未显示")
+                break
+            lines.append(line)
+        return "\n".join(lines)
+
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("mccleanup")
     async def mccleanup(self, event: AstrMessageEvent) -> MessageEventResult:
@@ -1275,10 +1400,11 @@ class MyPlugin(Star):
                 )
                 return
 
-            deleted = await self.database.cleanup_stale_servers(
-                await self._scope_id(event)
-            )
+            scope_id = await self._scope_id(event)
+            deleted = await self.database.cleanup_stale_servers(scope_id)
             if deleted:
+                for server in deleted:
+                    self._clear_notification_baseline(scope_id, int(server["id"]))
                 yield event.plain_result(self._format_cleanup_message(deleted))
             else:
                 yield event.plain_result("没有需要清理的服务器")
@@ -1288,7 +1414,9 @@ class MyPlugin(Star):
 
     @staticmethod
     def _format_cleanup_message(servers: list[dict[str, Any]]) -> str:
-        lines = ["自动清理完成，以下服务器因 10 天未查询成功已被删除:"]
+        lines = [
+            "自动清理完成，以下服务器因 10 天未查询成功已移出列表（历史数据已保留，可按 ID 查询或用 /mcpurge 彻底删除）:"
+        ]
         for server in servers:
             timestamp = server.get("last_success_time")
             if timestamp:
@@ -1314,40 +1442,62 @@ class MyPlugin(Star):
         try:
             access = await self._scope_access(event)
             scope_id = access.data_scope_id
-            servers = await self.database.get_all_servers(scope_id)
-            if not servers:
+            all_servers = await self.database.get_all_servers(
+                scope_id,
+                include_deleted=True,
+            )
+            if not all_servers:
                 yield event.plain_result(self._empty_scope_message(access))
                 return
 
+            active_servers = {
+                server_id: server
+                for server_id, server in all_servers.items()
+                if server.get("deleted_time") is None
+            }
+
             try:
-                request = parse_mcdata_arguments(identifier, time_range, servers)
+                request = parse_mcdata_arguments(identifier, time_range, all_servers)
             except RangeParseError as exc:
                 yield event.plain_result(str(exc))
                 return
 
-            end_time = int(time.time())
-            start_time = end_time - request.duration.seconds
+            now = int(time.time())
             query_interval = calculate_query_interval(request.duration.seconds)
 
             selected_servers: list[dict[str, Any]]
             if request.identifier:
-                matches = find_server_matches(servers, request.identifier)
-                if not matches:
-                    yield event.plain_result(
-                        f"没有找到服务器 {request.identifier}"
-                    )
-                    return
-                if len(matches) > 1:
-                    yield event.plain_result(
-                        format_ambiguous_server_match(
-                            request.identifier,
-                            matches,
+                normalized_id = (
+                    str(int(request.identifier))
+                    if request.identifier.isdigit()
+                    else None
+                )
+                if normalized_id is not None and normalized_id in all_servers:
+                    selected_servers = [all_servers[normalized_id]]
+                else:
+                    matches = find_server_matches(active_servers, request.identifier)
+                    if not matches:
+                        yield event.plain_result(
+                            f"没有找到服务器 {request.identifier}"
                         )
+                        return
+                    if len(matches) > 1:
+                        yield event.plain_result(
+                            format_ambiguous_server_match(
+                                request.identifier,
+                                matches,
+                            )
+                        )
+                        return
+                    selected_servers = [matches[0]]
+            else:
+                if not active_servers:
+                    yield event.plain_result(
+                        "当前没有在用服务器；如需查看已删除服务器的历史趋势，"
+                        "请先用 /mcids 查看全部 ID，再执行 /mcdata <ID> <时间范围>。"
                     )
                     return
-                selected_servers = [matches[0]]
-            else:
-                selected_servers = list(servers.values())
+                selected_servers = list(active_servers.values())
 
             rendered_count = 0
             has_renderable_data = False
@@ -1356,11 +1506,19 @@ class MyPlugin(Star):
                 if not request.identifier and rendered_count >= MAX_TREND_IMAGES:
                     limit_reached = True
                     break
+                deleted_time = server.get("deleted_time")
+                server_end_time = int(deleted_time) if deleted_time is not None else now
+                server_start_time = server_end_time - request.duration.seconds
+                chart_range_label = (
+                    f"{request.duration.label}（截至删除）"
+                    if deleted_time is not None
+                    else request.duration.label
+                )
                 points = await self.database.get_trend_points(
                     scope_id,
                     server["id"],
-                    start_time,
-                    end_time,
+                    server_start_time,
+                    server_end_time,
                     interval_seconds=query_interval,
                 )
                 history: list[Any] = []
@@ -1371,8 +1529,8 @@ class MyPlugin(Star):
                     )
                     half_bucket = resolution * 30
                     if (
-                        point.timestamp + half_bucket < start_time
-                        or point.timestamp - half_bucket > end_time
+                        point.timestamp + half_bucket < server_start_time
+                        or point.timestamp - half_bucket > server_end_time
                     ):
                         continue
                     if (
@@ -1385,8 +1543,8 @@ class MyPlugin(Star):
                 gaps = await self.database.get_trend_gaps(
                     scope_id,
                     server["id"],
-                    start_time,
-                    end_time,
+                    server_start_time,
+                    server_end_time,
                 )
                 gap_ranges = [
                     (gap.start_time, gap.end_time)
@@ -1400,9 +1558,9 @@ class MyPlugin(Star):
                         generate_trend_chart_image,
                         history,
                         f"[{server['id']}]{server['name']}",
-                        start_time=start_time,
-                        end_time=end_time,
-                        range_label=request.duration.label,
+                        start_time=server_start_time,
+                        end_time=server_end_time,
+                        range_label=chart_range_label,
                         interval_seconds=query_interval,
                         gap_ranges=gap_ranges,
                     )
