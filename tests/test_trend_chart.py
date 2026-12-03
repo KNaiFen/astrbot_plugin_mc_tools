@@ -12,9 +12,9 @@ from script.trend_chart import (
     AVG_COLOR,
     AXIS_CANDIDATE_COUNT,
     BUNDLED_FONT_PATH,
+    CARD_BG,
     DAY_BAND_BG,
     DAY_DIVIDER,
-    MIN_COLOR,
     PEAK_COLOR,
     PLOT_LEFT_PIXELS,
     SOFT_Y_FLOOR,
@@ -27,15 +27,12 @@ from script.trend_chart import (
     build_day_divider_timestamps,
     build_natural_time_ticks,
     build_target_timestamps,
-    calculate_band_display_interval,
     calculate_capsule_bar_interval,
-    calculate_daily_line_interval,
     calculate_query_interval,
     filter_points_in_gaps,
     format_axis_timestamp,
     generate_trend_chart_image,
     max_data_points_for_width,
-    monotone_cubic_interpolate,
     nice_y_ticks,
     normalize_gap_ranges,
     select_chart_mode,
@@ -133,21 +130,8 @@ class TrendChartTests(unittest.TestCase):
             max_points,
         )
 
-    def test_band_display_interval_selects_comfortable_visual_buckets(self):
-        self.assertEqual(
-            calculate_band_display_interval(7 * 24 * 3600, plot_width_pixels=890),
-            60 * 60,
-        )
-        self.assertEqual(
-            calculate_band_display_interval(30 * 24 * 3600, plot_width_pixels=890),
-            4 * 60 * 60,
-        )
-        self.assertEqual(
-            calculate_band_display_interval(365 * 24 * 3600, plot_width_pixels=890),
-            2 * 24 * 3600,
-        )
-
-    def test_capsule_bar_interval_selects_clean_hour_divisors(self):
+    def test_capsule_bar_interval_selects_clean_units_across_all_ranges(self):
+        # 短中周期（<=14 天）：分钟/小时整除分桶
         self.assertEqual(
             calculate_capsule_bar_interval(7 * 3600, plot_width_pixels=890),
             5 * 60,
@@ -160,36 +144,35 @@ class TrendChartTests(unittest.TestCase):
             calculate_capsule_bar_interval(48 * 3600, plot_width_pixels=890),
             60 * 60,
         )
-
-    def test_daily_line_interval_uses_at_least_one_day_to_eliminate_diurnal_comb(self):
         self.assertEqual(
-            calculate_daily_line_interval(14 * 24 * 3600, plot_width_pixels=890),
+            calculate_capsule_bar_interval(3 * 24 * 3600, plot_width_pixels=890),
+            60 * 60,
+        )
+        self.assertEqual(
+            calculate_capsule_bar_interval(7 * 24 * 3600, plot_width_pixels=890),
+            2 * 3600,
+        )
+        self.assertEqual(
+            calculate_capsule_bar_interval(14 * 24 * 3600, plot_width_pixels=890),
+            4 * 3600,
+        )
+        # 长周期（>14 天）：自然日/多日/按周分桶
+        self.assertEqual(
+            calculate_capsule_bar_interval(30 * 24 * 3600, plot_width_pixels=890),
             24 * 3600,
         )
         self.assertEqual(
-            calculate_daily_line_interval(30 * 24 * 3600, plot_width_pixels=890),
-            24 * 3600,
+            calculate_capsule_bar_interval(90 * 24 * 3600, plot_width_pixels=890),
+            2 * 24 * 3600,
         )
         self.assertEqual(
-            calculate_daily_line_interval(365 * 24 * 3600, plot_width_pixels=890),
+            calculate_capsule_bar_interval(180 * 24 * 3600, plot_width_pixels=890),
             3 * 24 * 3600,
         )
-
-    def test_monotone_cubic_interpolate_never_overshoots_extrema_or_flat_segments(self):
-        points = [(0.0, 100.0), (10.0, 100.0), (20.0, 20.0), (30.0, 100.0), (40.0, 100.0)]
-        sampled = monotone_cubic_interpolate(
-            points,
-            samples_per_segment=8,
-            min_y=0.0,
-            max_y=100.0,
+        self.assertEqual(
+            calculate_capsule_bar_interval(365 * 24 * 3600, plot_width_pixels=890),
+            7 * 24 * 3600,
         )
-
-        self.assertGreater(len(sampled), len(points))
-        self.assertTrue(all(20.0 <= y <= 100.0 for _x, y in sampled))
-        flat_first = [y for x, y in sampled if 0.0 <= x <= 10.0]
-        flat_last = [y for x, y in sampled if 30.0 <= x <= 40.0]
-        self.assertTrue(all(y == 100.0 for y in flat_first))
-        self.assertTrue(all(y == 100.0 for y in flat_last))
 
     def test_nice_y_ticks_applies_soft_floor_for_low_counts(self):
         for low in (0, 1, 2, 3, 4):
@@ -314,7 +297,7 @@ class TrendChartTests(unittest.TestCase):
             "sparse_impulse",
         )
 
-        # 7 天常态活跃 + 完整统计 -> 峰值包络与均值主线
+        # 7 天常态活跃 + 完整统计 -> 统一胶囊柱
         active_7d = [
             TrendSeriesPoint(
                 timestamp=index * 900,
@@ -330,10 +313,10 @@ class TrendChartTests(unittest.TestCase):
         ]
         self.assertEqual(
             select_chart_mode(active_7d, 7 * 24 * 3600, display_interval=900),
-            "range_band",
+            "capsule_bars",
         )
 
-        # 365 天全年活跃大服 -> 按日/多日干脆三线折线，绝不误入稀疏脉冲柱
+        # 365 天全年活跃大服 -> 统一按周胶囊柱，绝不误入稀疏脉冲柱
         yearly_active = [
             TrendSeriesPoint(
                 timestamp=index * 12 * 3600,
@@ -351,10 +334,10 @@ class TrendChartTests(unittest.TestCase):
             select_chart_mode(
                 yearly_active, 365 * 24 * 3600, display_interval=12 * 3600
             ),
-            "daily_tri_linear",
+            "capsule_bars",
         )
 
-        # 30 天常态活跃 -> 按自然日干脆三线折线（消除 30 齿梳子）
+        # 30 天常态活跃 -> 统一按自然日胶囊柱
         active_30d = [
             TrendSeriesPoint(
                 timestamp=index * 3600,
@@ -372,10 +355,10 @@ class TrendChartTests(unittest.TestCase):
             select_chart_mode(
                 active_30d, 30 * 24 * 3600, display_interval=3600
             ),
-            "daily_tri_linear",
+            "capsule_bars",
         )
 
-        # 7 天常态活跃但全是旧版无均值数据 -> 仍走平滑峰值曲线（不伪造均值）
+        # 7 天常态活跃但全是旧版无均值数据 -> 仍走胶囊柱（仅绘峰值轮廓，不伪造均值）
         legacy_active_7d = [
             TrendSeriesPoint(
                 timestamp=index * 900,
@@ -389,7 +372,7 @@ class TrendChartTests(unittest.TestCase):
             select_chart_mode(
                 legacy_active_7d, 7 * 24 * 3600, display_interval=900
             ),
-            "range_band",
+            "capsule_bars",
         )
 
     def test_natural_time_ticks_align_to_clean_shanghai_boundaries(self):
@@ -727,10 +710,10 @@ class TrendChartTests(unittest.TestCase):
         self.assertGreater(red_pixels, 400)
         self.assertLess(len(encoded.encode("ascii")), 64 * 1024)
 
-    def test_sparse_and_range_band_modes_render_distinct_compact_pngs(self):
+    def test_sparse_and_capsule_modes_render_distinct_compact_pngs(self):
         end = int(datetime(2026, 7, 20, 12, 0, tzinfo=SHANGHAI).timestamp())
 
-        # 30 天长草服单次登录 5 分钟
+        # 30 天长草服单次登录 5 分钟 -> 稀疏脉冲模式
         start_30d = end - 30 * 24 * 3600
         sparse_history = [
             TrendSeriesPoint(
@@ -763,7 +746,7 @@ class TrendChartTests(unittest.TestCase):
         )
         self.assertEqual(upper_peak_pixels, 0)
 
-        # 7 天活跃服（峰值包络 + 均值主线）
+        # 7 天活跃服（2h 紧凑圆角胶囊柱）
         start_7d = end - 7 * 24 * 3600
         active_history = [
             TrendSeriesPoint(
@@ -778,24 +761,24 @@ class TrendChartTests(unittest.TestCase):
             )
             for step in range(7 * 24 * 4)
         ]
-        band_b64 = generate_trend_chart_image(
+        capsule_7d_b64 = generate_trend_chart_image(
             active_history,
             "[3]活跃生存服",
             start_time=start_7d,
             end_time=end,
             range_label="7 天",
         )
-        band_img = Image.open(io.BytesIO(base64.b64decode(band_b64))).convert("RGB")
-        self.assertEqual(band_img.size, (1000, 520))
-        self.assertLess(len(band_b64.encode("ascii")), 64 * 1024)
-        avg_line_pixels = sum(
-            near_color(band_img.getpixel((x, y)), AVG_COLOR, tolerance=40)
-            for y in range(120, band_img.height - 95)
-            for x in range(PLOT_LEFT_PIXELS, band_img.width - 40)
+        capsule_7d_img = Image.open(io.BytesIO(base64.b64decode(capsule_7d_b64))).convert("RGB")
+        self.assertEqual(capsule_7d_img.size, (1000, 520))
+        self.assertLess(len(capsule_7d_b64.encode("ascii")), 64 * 1024)
+        avg_bar_pixels = sum(
+            near_color(capsule_7d_img.getpixel((x, y)), AVG_COLOR, tolerance=40)
+            for y in range(120, capsule_7d_img.height - 95)
+            for x in range(PLOT_LEFT_PIXELS, capsule_7d_img.width - 40)
         )
-        self.assertGreater(avg_line_pixels, 200)
+        self.assertGreater(avg_bar_pixels, 200)
 
-        # 30 天衰减活跃服（按日干脆折线：Max / Avg / Min 三线）
+        # 30 天衰减活跃服（1d 按自然日紧凑胶囊柱 + 含 2 小时短时故障）
         decay_history = []
         for hour in range(30 * 24):
             day = hour // 24
@@ -817,22 +800,28 @@ class TrendChartTests(unittest.TestCase):
                     stats_complete=True,
                 )
             )
-        tri_b64 = generate_trend_chart_image(
+        gap_start = start_30d + 10 * 24 * 3600 + 3 * 3600
+        capsule_30d_b64 = generate_trend_chart_image(
             decay_history,
             "[4]周目生存服",
             start_time=start_30d,
             end_time=end,
             range_label="30 天",
+            gap_ranges=[(gap_start, gap_start + 2 * 3600)],
         )
-        tri_img = Image.open(io.BytesIO(base64.b64decode(tri_b64))).convert("RGB")
-        self.assertEqual(tri_img.size, (1000, 520))
-        self.assertLess(len(tri_b64.encode("ascii")), 64 * 1024)
-        min_line_pixels = sum(
-            near_color(tri_img.getpixel((x, y)), MIN_COLOR, tolerance=40)
-            for y in range(120, tri_img.height - 82)
-            for x in range(PLOT_LEFT_PIXELS, tri_img.width - 40)
+        capsule_30d_img = Image.open(io.BytesIO(base64.b64decode(capsule_30d_b64))).convert("RGB")
+        self.assertEqual(capsule_30d_img.size, (1000, 520))
+        self.assertLess(len(capsule_30d_b64.encode("ascii")), 64 * 1024)
+        # 确认卡片背景量化后保持纯净深海石墨色，不偏紫
+        self.assertTrue(
+            near_color(capsule_30d_img.getpixel((500, 125)), CARD_BG, tolerance=8)
         )
-        self.assertGreater(min_line_pixels, 200)
+        avg_30d_pixels = sum(
+            near_color(capsule_30d_img.getpixel((x, y)), AVG_COLOR, tolerance=40)
+            for y in range(120, capsule_30d_img.height - 95)
+            for x in range(PLOT_LEFT_PIXELS, capsule_30d_img.width - 40)
+        )
+        self.assertGreater(avg_30d_pixels, 200)
 
 
 if __name__ == "__main__":
