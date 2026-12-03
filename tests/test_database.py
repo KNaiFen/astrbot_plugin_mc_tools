@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import aiosqlite
 
 from script.database import (
+    AmbiguousPurgeTargetError,
     DATABASE_FILENAME,
     DAY_SECONDS,
     FIFTEEN_MINUTES,
@@ -67,13 +68,30 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current["failed_count"], 0)
 
         await database.record_sample("100", 1, 600, 4)
-        deleted = await database.delete_server("100", "1")
+        deleted = await database.delete_server("100", "1", now=900)
         self.assertEqual(deleted["name"], "主服")
+        self.assertEqual(deleted["deleted_time"], 900)
+        # 软删除保留趋势历史，并从默认在用列表中隐藏
+        self.assertEqual(
+            [p.count for p in await database.get_trend_points("100", 1, 0, 1200)],
+            [4],
+        )
+        self.assertEqual(list((await database.get_all_servers("100")).keys()), ["2"])
+        self.assertEqual(
+            list((await database.get_all_servers("100", include_deleted=True)).keys()),
+            ["1", "2"],
+        )
+        # 彻底删除（purge_server）级联清除趋势历史，且 ID 仍不回收
+        purged = await database.purge_server("100", "1")
+        self.assertEqual(purged["id"], 1)
         self.assertEqual(
             await database.get_trend_points("100", 1, 0, 1200),
             [],
         )
-        self.assertEqual(list((await database.get_all_servers("100")).keys()), ["2"])
+        self.assertEqual(
+            list((await database.get_all_servers("100", include_deleted=True)).keys()),
+            ["2"],
+        )
 
     async def test_scope_server_quota_is_enforced_inside_transaction(self):
         database = await self.open_database()
@@ -321,7 +339,21 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             [(gap_start, gap_end, 29)],
         )
 
-        await database.delete_server("100", str(server["id"]))
+        await database.delete_server("100", str(server["id"]), now=now)
+        # 软删除保留故障历史
+        self.assertEqual(
+            len(
+                await database.get_trend_gaps(
+                    "100",
+                    server["id"],
+                    gap_start - DAY_SECONDS,
+                    gap_end + DAY_SECONDS,
+                )
+            ),
+            1,
+        )
+        # 彻底删除级联清除故障历史
+        await database.purge_server("100", str(server["id"]))
         self.assertEqual(
             await database.get_trend_gaps(
                 "100",
@@ -732,7 +764,8 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         await database.record_sample("100", server["id"], 12_345, 7)
 
         async with database._transaction() as connection:
-            await connection.execute("DROP INDEX idx_servers_scope_host")
+            await connection.execute("DROP INDEX idx_servers_active_scope_host")
+            await connection.execute("DROP INDEX idx_servers_active_scope_name")
             await connection.execute("DROP INDEX idx_trend_rollup")
             await connection.execute(
                 "CREATE INDEX idx_servers_host ON servers(host)"
@@ -774,9 +807,12 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
 
         server_indexes = await indexes("servers")
         trend_indexes = await indexes("trend_points")
-        self.assertIn("idx_servers_scope_host", server_indexes)
-        self.assertTrue(server_indexes["idx_servers_scope_host"])
+        self.assertIn("idx_servers_active_scope_host", server_indexes)
+        self.assertTrue(server_indexes["idx_servers_active_scope_host"])
+        self.assertIn("idx_servers_active_scope_name", server_indexes)
+        self.assertTrue(server_indexes["idx_servers_active_scope_name"])
         self.assertNotIn("idx_servers_host", server_indexes)
+        self.assertNotIn("idx_servers_scope_host", server_indexes)
         self.assertIn("idx_trend_rollup", trend_indexes)
         self.assertNotIn("idx_trend_time", trend_indexes)
 
@@ -797,7 +833,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         database = await self.open_database()
         await database.add_server("100", "一号服", "same.example.com")
         async with database._transaction() as connection:
-            await connection.execute("DROP INDEX idx_servers_scope_host")
+            await connection.execute("DROP INDEX idx_servers_active_scope_host")
             await connection.execute(
                 "CREATE INDEX idx_servers_scope_host ON servers(scope_id, host)"
             )
@@ -1062,7 +1098,132 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
 
         deleted = await database.cleanup_stale_servers("100", now=now)
         self.assertEqual([server["id"] for server in deleted], [stale["id"]])
+        self.assertEqual(deleted[0]["deleted_time"], now)
         self.assertIsNotNone(await database.get_server("100", str(active["id"])))
+        self.assertIsNone(await database.get_server("100", str(stale["id"])))
+        archived = await database.get_server(
+            "100", str(stale["id"]), include_deleted=True
+        )
+        self.assertIsNotNone(archived)
+        self.assertEqual(archived["deleted_time"], now)
+
+    async def test_soft_delete_allows_reusing_name_and_host_with_monotonic_id(self):
+        database = await self.open_database()
+        first = await database.add_server("100", "生存主服", "mc.example.com")
+        self.assertEqual(first["id"], 1)
+        await database.record_poll_results([("100", 1, 5)], timestamp=1000)
+        await database.record_poll_results([("100", 1, None)], timestamp=1200)
+
+        deleted = await database.delete_server("100", "生存主服", now=1500)
+        self.assertEqual(deleted["id"], 1)
+        self.assertEqual(deleted["deleted_time"], 1500)
+
+        # 软删除后不参与后台采样、不计入配额、迟到采样不会再写入
+        self.assertEqual(await database.get_all_server_targets(), [])
+        self.assertEqual(await database.get_server_count("100"), 0)
+        await database.record_poll_results([("100", 1, 9)], timestamp=1800)
+        points = await database.get_trend_points("100", 1, 0, 2000)
+        self.assertEqual([p.count for p in points], [5])
+        # 软删除同时关闭开放故障区间
+        gaps = await database.get_trend_gaps("100", 1, 0, 2000)
+        self.assertEqual([(g.start_time, g.end_time) for g in gaps], [(1200, 1500)])
+
+        # 同名同地址可重新添加，且 ID 单调递增为 2
+        second = await database.add_server("100", "生存主服", "mc.example.com")
+        self.assertIsNotNone(second)
+        self.assertEqual(second["id"], 2)
+        await database.delete_server("100", "2", now=2000)
+
+        # 两个同名已删除服务器按名称 purge 会触发歧义错误，按 ID 可精准彻底删除
+        with self.assertRaises(AmbiguousPurgeTargetError) as ctx:
+            await database.purge_server("100", "生存主服")
+        self.assertEqual([m["id"] for m in ctx.exception.matches], [1, 2])
+
+        purged = await database.purge_server("100", "1")
+        self.assertEqual(purged["id"], 1)
+        self.assertEqual(await database.get_trend_points("100", 1, 0, 2000), [])
+        self.assertEqual(await database.get_trend_gaps("100", 1, 0, 2000), [])
+        # 再新建仍延续 ID=3，不复用已删除的 ID
+        third = await database.add_server("100", "生存主服", "mc.example.com")
+        self.assertEqual(third["id"], 3)
+
+    async def test_schema_v6_upgrades_to_v7_preserving_trends_and_gaps(self):
+        db_path = self.data_dir / DATABASE_FILENAME
+        async with aiosqlite.connect(db_path) as connection:
+            await connection.execute("PRAGMA foreign_keys = ON")
+            await connection.executescript(
+                """
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+                CREATE TABLE scopes (
+                    scope_id TEXT PRIMARY KEY,
+                    next_id INTEGER NOT NULL DEFAULT 1,
+                    last_cleanup INTEGER
+                ) WITHOUT ROWID;
+                CREATE TABLE servers (
+                    scope_id TEXT NOT NULL,
+                    server_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    created_time INTEGER NOT NULL,
+                    last_success_time INTEGER,
+                    last_failed_time INTEGER,
+                    failed_count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (scope_id, server_id),
+                    UNIQUE (scope_id, name),
+                    FOREIGN KEY (scope_id) REFERENCES scopes(scope_id) ON DELETE CASCADE
+                ) WITHOUT ROWID;
+                CREATE UNIQUE INDEX idx_servers_scope_host ON servers(scope_id, host);
+                CREATE TABLE trend_points (
+                    scope_id TEXT NOT NULL,
+                    server_id INTEGER NOT NULL,
+                    bucket_start INTEGER NOT NULL,
+                    bucket_minutes INTEGER NOT NULL,
+                    max_online INTEGER NOT NULL,
+                    min_online INTEGER NOT NULL,
+                    sum_online REAL NOT NULL,
+                    active_minutes REAL NOT NULL DEFAULT 0,
+                    weight_minutes INTEGER NOT NULL DEFAULT 1,
+                    sample_count INTEGER NOT NULL DEFAULT 1,
+                    stats_complete INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (scope_id, server_id, bucket_start, bucket_minutes),
+                    FOREIGN KEY (scope_id, server_id) REFERENCES servers(scope_id, server_id) ON DELETE CASCADE
+                ) WITHOUT ROWID;
+                CREATE TABLE trend_gaps (
+                    scope_id TEXT NOT NULL,
+                    server_id INTEGER NOT NULL,
+                    gap_start INTEGER NOT NULL,
+                    gap_end INTEGER,
+                    last_failure_time INTEGER NOT NULL,
+                    failure_count INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (scope_id, server_id, gap_start),
+                    FOREIGN KEY (scope_id, server_id) REFERENCES servers(scope_id, server_id) ON DELETE CASCADE
+                ) WITHOUT ROWID;
+                INSERT INTO meta VALUES('schema_version', '6');
+                INSERT INTO scopes VALUES('100', 2, NULL);
+                INSERT INTO servers VALUES('100', 1, '老服', 'old.example.com', 100, 200, NULL, 0);
+                INSERT INTO trend_points VALUES('100', 1, 600, 1, 7, 7, 7.0, 1.0, 1, 1, 1);
+                INSERT INTO trend_gaps VALUES('100', 1, 900, 1020, 960, 2);
+                PRAGMA user_version = 6;
+                """
+            )
+            await connection.commit()
+
+        upgraded = McDatabase(db_path)
+        await upgraded.initialize()
+        self.database = upgraded
+
+        self.assertEqual(await upgraded.get_meta("schema_version"), "7")
+        cursor = await upgraded.connection.execute("PRAGMA foreign_keys")
+        self.assertEqual((await cursor.fetchone())[0], 1)
+        # 原趋势点和故障区间 100% 完整保留，未被重建表误级联删除
+        points = await upgraded.get_trend_points("100", 1, 0, 2000)
+        gaps = await upgraded.get_trend_gaps("100", 1, 0, 2000)
+        self.assertEqual([p.count for p in points], [7])
+        self.assertEqual([(g.start_time, g.end_time) for g in gaps], [(900, 1020)])
+        # 软删除后可同名同址重建
+        await upgraded.delete_server("100", "1", now=1500)
+        recreated = await upgraded.add_server("100", "老服", "old.example.com")
+        self.assertEqual(recreated["id"], 2)
 
 
 if __name__ == "__main__":

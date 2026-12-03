@@ -9,7 +9,7 @@
 ## 当前状态
 
 - 当前插件版本：`v2.11.0`。
-- SQLite schema：`6`。
+- SQLite schema：`7`。
 - 正式 Git 仓库：`https://github.com/KNaiFen/astrbot_plugin_mc_tools`（已同步写入 `metadata.yaml` 的 `repo` 字段）；采用双分支策略：`dev` 保存完整开发历史、文档、测试、CI 与 `.agents/` 记忆，`main` 为纯净发布分支，仅保留插件运行代码、资源、许可证与用户文档（不含 `docs/`、`AGENTS.md`、`.agents/`、`tests/` 等开发资料）。
 - 数据目录：`data/plugin_data/astrbot_mcgetter/`。
 - 正式数据库：`mcgetter.sqlite3`。
@@ -21,11 +21,11 @@
 
 ## 架构摘要
 
-- `main.py`：11 个命令、统一会话 scope、SQLite 生命周期、实时查询、分钟采样、玩家进出通报、RCON 路由和小时压缩调度。
-- `script/database.py`：五表 schema v6、scope 配额、唯一地址、CRUD、趋势多统计与失败区间事务、北京时间对齐显示桶聚合、单 SQL 分层压缩和旧 JSON 原子迁移。
+- `main.py`：13 个命令、统一会话 scope、SQLite 生命周期、实时查询、分钟采样、玩家进出通报、RCON 路由和小时压缩调度。
+- `script/database.py`：五表 schema v7（`servers.deleted_time` 软删除归档 + 仅在用部分唯一索引 + 真删除 `purge_server`）、scope 配额、唯一地址、CRUD、趋势多统计与失败区间事务、北京时间对齐显示桶聚合、单 SQL 分层压缩和旧 JSON 原子迁移。
 - `script/group_sharing.py`：解析 AstrBot 群额外功能配置，校验子群与通报目标，并将 scope 和主动消息路由限制在同一平台实例。
 - `script/player_notifications.py`：维护内存玩家基线，计算实名/匿名进出事件并生成最多 100 行的合并消息。
-- `script/mcdata_args.py`：`/mcdata` 参数兼容、单位与 365 天边界。
+- `script/mcdata_args.py`：`/mcdata` 参数兼容、单位与 3650 天边界。
 - `script/mcrun_args.py`：`/mcrun` 原始消息、严格 ASCII 双引号、转义和 1446 字节边界解析。
 - `script/rcon_config.py`：解析每服务器一项的 RCON 表单卡，为每个服务器 ID 保存独立主机、端口和密码，并迁移旧按群 JSON。
 - `script/rcon_executor.py`：一次性异步 RCON 连接、分片响应、同目标串行、全局并发与结构化不确定结果。
@@ -45,7 +45,7 @@
 - schema v6 仍以 `(scope_id, server_id, bucket_start, bucket_minutes)` 为趋势主键，保留 `10/30` 分钟合法约束以兼容旧库历史点；1 分钟桶采用分钟槽位时间加权以防重复 `/mc` 污染均值，历史旧粗桶标记 `stats_complete=0` 且在 30 天外自然归并进 60 分钟层。
 - 连续查询失败使用 `trend_gaps` 半开区间永久保留；失败不写人数 0 或 -1，下一次成功关闭区间，迟到事件不能重开已结束缺口。趋势图通过底部健康状态条和淡红背景带展示故障，不污染人数 Y 轴。
 - 所有存储时间为 Unix 秒，显示为 `Asia/Shanghai`。
-- 删除服务器必须级联删除趋势点和失败区间。
+- `servers` 通过 `deleted_time` 支持软删除归档，并在用名称和地址使用 `WHERE deleted_time IS NULL` 的部分唯一索引：`/mcdel` 与 10 天清理只写入 `deleted_time` 并关闭开放 `trend_gaps`，不删除历史数据、不占在用配额、不参与采样，且允许原名称/地址以递增的新 ID 重新添加；只有 `/mcpurge` 执行物理删除并通过外键级联清除全部趋势点和失败区间（ID 同样不回收）。
 - 默认运行时 scope 为 `session:{event.unified_msg_origin}`；共享子群使用同平台实例的主群 scope。旧纯群号 scope 首次访问时原子迁移，归属不明的旧空私聊 scope 不自动认领。
 - 共享关系以 AstrBot 插件配置为唯一事实源，不写入 SQLite；子群原有数据不迁移、不合并、不删除。
 - 绑定子群允许为空；同一子群最多绑定一个 Q 群。通知群可以是当前 Q 群或其绑定子群，通报服务器 ID 为去重正整数，不存在的 ID 按实际 scope 跳过并每次加载警告一次。
@@ -55,12 +55,13 @@
 ## 命令契约
 
 - `/mc` 无参数返回一条多行文字摘要，状态行固定为 `[ID]名称: 状态`；指定唯一名称片段、完整名称或 ID 时才显示玩家名称。
-- `/mc`、`/mcdata` 按 ID、原样完整名称、忽略大小写完整名称、连续子串依次匹配；多结果拒绝执行并列出候选。管理员地址和写操作保持精确标识。
-- `/mcdata` 默认 `24h`，无单位或 `h` 表示小时，`d` 表示天，最大 `365d`。
-- `/mcdata` 单个纯数字匹配 ID 时优先视为服务器，否则视为全服小时数。
+- `/mc`、`/mcdata` 按 ID、原样完整名称、忽略大小写完整名称、连续子串依次匹配在用服务器；多结果拒绝执行并列出候选。管理员地址和写操作保持精确标识。
+- `/mcids` 列出当前会话（或主群）全部服务器 ID 与状态（含已删除归档与删除时间，输出上限 3000 字符），所有人与绑定子群可用。
+- `/mcdata` 默认 `24h`，无单位或 `h` 表示小时，`d` 表示天，最大 `3650d`。全服模式只包含在用服务器；指定已删除归档服务器的数字 ID 时仍可查询，且查询窗口截至其 `deleted_time` 倒查（图表副标题标注“截至删除”）。
+- `/mcdata` 单个纯数字匹配服务器 ID（含已删除归档）时优先视为服务器，否则视为全服小时数。
 - 历史图不依赖服务器当前可达性；人数点或失败区间任一存在即可渲染，全服模式跳过两者都没有的服务器。
-- 趋势图标题固定为 `[ID]服务器名称`；`/mcdel` 成功回复包含数据库记录中的名称与 ID。
-- 共享子群的 `/mc`、`/mcdata`、`/mclist`、`/mcget` 读取主群 scope；`/mcadd`、`/mcdel`、`/mcup`、`/mccleanup` 在任何副作用前拒绝。
+- 趋势图标题固定为 `[ID]服务器名称`；`/mcdel` 软删除并保留历史（回复提示 `/mcdata <ID>` 与 `/mcpurge <ID>`）；`/mcpurge` 仅管理员在主群/独立群使用，按 ID 或精确名称彻底删除服务器及全部趋势/故障历史（多台重名已删除服务器时报错并列出候选 ID）。
+- 共享子群的 `/mc`、`/mcdata`、`/mclist`、`/mcids`、`/mcget` 读取主群 scope；`/mcadd`、`/mcdel`、`/mcpurge`、`/mcup`、`/mccleanup` 在任何副作用前拒绝。
 - `/mcrun <服务器名称片段或 ID> "<命令>"` 仅 AstrBot 管理员群聊可用，按 ID、完整名称、忽略大小写完整名称和唯一连续片段匹配服务器；允许任意 Minecraft 命令，绑定子群固定使用同平台主群 scope 和 RCON 条目，私聊拒绝。
 - `/mcrun` 每次只尝试一次；成功响应标题固定为 `[ID]名称 命令执行结果：`，命令开始发送后断连或超时必须提示“结果不确定，命令可能已执行”；响应最多显示 3000 字符，不修改趋势、故障区间或通知基线。
 - `/mcrunlist` 仅 AstrBot 管理员群聊可用，按当前群或同平台主群列出启用 RCON 条目的 ID、名称、主机和端口；不解析或显示密码、环境变量名，不建立 RCON 连接，私聊拒绝。

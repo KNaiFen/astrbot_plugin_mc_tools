@@ -330,6 +330,7 @@ class TrendChartTests(unittest.TestCase):
         self.assertEqual(calculate_query_interval(7 * 24 * 3600), 15 * 60)
         self.assertEqual(calculate_query_interval(30 * 24 * 3600), 60 * 60)
         self.assertEqual(calculate_query_interval(365 * 24 * 3600), 12 * 3600)
+        self.assertEqual(calculate_query_interval(3650 * 24 * 3600), 7 * 24 * 3600)
         self.assertLessEqual(
             (24 * 3600 + calculate_query_interval(24 * 3600) - 1)
             // calculate_query_interval(24 * 3600),
@@ -354,6 +355,7 @@ class TrendChartTests(unittest.TestCase):
             (90 * 24 * 3600, 24 * 3600),
             (180 * 24 * 3600, 2 * 24 * 3600),
             (365 * 24 * 3600, 7 * 24 * 3600),
+            (3650 * 24 * 3600, 42 * 24 * 3600),
         ]
         for duration_seconds, expected in expected_intervals:
             with self.subTest(duration_seconds=duration_seconds):
@@ -1068,6 +1070,50 @@ class TrendChartTests(unittest.TestCase):
         gap_x = PLOT_LEFT_PIXELS + 3
         gap_pixel = edge_img.getpixel((gap_x, 260))
         self.assertLessEqual(gap_pixel[2], CARD_BG[2] + 5)
+
+    def test_multi_year_3650d_ticks_dividers_and_png_render_cleanly(self):
+        end = int(datetime(2026, 12, 3, 12, 0, tzinfo=SHANGHAI).timestamp())
+        start_3y = end - 3 * 365 * 24 * 3600
+        start_10y = end - 3650 * 24 * 3600
+
+        ticks_3y = build_natural_time_ticks(start_3y, end)
+        self.assertTrue(any(label == "07月" for _ts, label in ticks_3y))
+        self.assertTrue(any(label.endswith("-01") for _ts, label in ticks_3y))
+
+        ticks_10y = build_natural_time_ticks(start_10y, end)
+        self.assertEqual(
+            [label for _ts, label in ticks_10y],
+            [f"{year}年" for year in range(2017, 2027)],
+        )
+        year_divs_10y = build_time_band_dividers(start_10y, end)
+        self.assertEqual(len(year_divs_10y), 10)
+
+        week = 7 * 24 * 3600
+        ten_year_history = [
+            TrendSeriesPoint(
+                timestamp=start_10y + idx * week + week // 2,
+                count=int(4 + 8 * abs(math.sin(idx / 24.0))),
+                resolution_minutes=10080,
+                min_count=0,
+                avg_count=2.0 + 3.0 * abs(math.sin(idx / 24.0)),
+                active_minutes=4500.0,
+                weight_minutes=10080,
+                stats_complete=True,
+            )
+            for idx in range(520)
+        ]
+        ten_year_b64 = generate_trend_chart_image(
+            ten_year_history,
+            "[9]十年老服",
+            start_time=start_10y,
+            end_time=end,
+            range_label="3650 天（截至删除）",
+        )
+        ten_year_img = Image.open(
+            io.BytesIO(base64.b64decode(ten_year_b64))
+        ).convert("RGB")
+        self.assertEqual(ten_year_img.size, (1000, 520))
+        self.assertLess(len(ten_year_b64.encode("ascii")), 64 * 1024)
 
 
 if __name__ == "__main__":

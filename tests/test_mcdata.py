@@ -61,13 +61,14 @@ class McDataArgumentTests(unittest.TestCase):
         self.assertEqual(request.identifier, "九号服")
         self.assertEqual(request.duration.seconds, 30 * DAY_SECONDS)
 
-    def test_maximum_is_three_hundred_sixty_five_days(self):
+    def test_maximum_is_ten_years_3650_days(self):
         self.assertEqual(parse_duration("365d").seconds, 365 * DAY_SECONDS)
-        self.assertEqual(parse_duration("8760h").seconds, 365 * DAY_SECONDS)
-        with self.assertRaisesRegex(RangeParseError, "不能超过 365 天"):
-            parse_duration("366d")
-        with self.assertRaisesRegex(RangeParseError, "不能超过 365 天"):
-            parse_duration("8761")
+        self.assertEqual(parse_duration("3650d").seconds, 3650 * DAY_SECONDS)
+        self.assertEqual(parse_duration("87600h").seconds, 3650 * DAY_SECONDS)
+        with self.assertRaisesRegex(RangeParseError, "不能超过 3650 天"):
+            parse_duration("3651d")
+        with self.assertRaisesRegex(RangeParseError, "不能超过 3650 天"):
+            parse_duration("87601")
 
     def test_invalid_or_non_positive_range_is_rejected(self):
         for value in ("0", "-1h", "1.5d", "7w", ""):

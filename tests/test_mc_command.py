@@ -263,6 +263,7 @@ def make_database_mock():
         find_server_by_host=AsyncMock(return_value=None),
         add_server=AsyncMock(return_value=None),
         delete_server=AsyncMock(return_value=None),
+        purge_server=AsyncMock(return_value=None),
         update_server=AsyncMock(return_value=None),
         migrate_legacy_scope=AsyncMock(return_value=False),
         close_open_gaps_for_scopes=AsyncMock(return_value=0),
@@ -517,19 +518,132 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.database.get_all_servers.assert_not_awaited()
 
     async def test_mcdel_success_returns_deleted_name_and_id(self):
+        self.plugin._player_notification_states = {
+            (TEST_SCOPE_ID, 12): MAIN.PlayerNotificationState(
+                host="twelve.example.com",
+                online_count=1,
+                players=frozenset({"Steve"}),
+            )
+        }
         self.plugin.database.delete_server.return_value = {
             "id": 12,
             "name": "十二号服",
             "host": "twelve.example.com",
+            "deleted_time": 1_700_000_000,
         }
 
         results = await collect_results(self.plugin.mcdel(self.event, "12"))
 
-        self.assertEqual(results, ["成功删除服务器 十二号服 (ID: 12)"])
+        self.assertEqual(len(results), 1)
+        self.assertIn("成功删除服务器 十二号服 (ID: 12)", results[0])
+        self.assertIn("/mcdata 12", results[0])
+        self.assertIn("/mcpurge 12", results[0])
+        self.assertNotIn((TEST_SCOPE_ID, 12), self.plugin._player_notification_states)
         self.plugin.database.delete_server.assert_awaited_once_with(
             TEST_SCOPE_ID,
             "12",
         )
+
+    async def test_mcpurge_deletes_server_and_handles_ambiguous_or_missing(self):
+        self.plugin._player_notification_states = {
+            (TEST_SCOPE_ID, 12): MAIN.PlayerNotificationState(
+                host="twelve.example.com",
+                online_count=1,
+                players=frozenset({"Steve"}),
+            )
+        }
+        self.plugin.database.purge_server.return_value = {
+            "id": 12,
+            "name": "十二号服",
+            "host": "twelve.example.com",
+            "deleted_time": 1_700_000_000,
+        }
+
+        purged = await collect_results(self.plugin.mcpurge(self.event, "12"))
+
+        self.assertEqual(
+            purged,
+            ["已彻底删除服务器 十二号服 (ID: 12) 及其全部历史数据"],
+        )
+        self.assertNotIn((TEST_SCOPE_ID, 12), self.plugin._player_notification_states)
+        self.plugin.database.purge_server.assert_awaited_once_with(
+            TEST_SCOPE_ID,
+            "12",
+        )
+
+        self.plugin.database.purge_server.reset_mock()
+        self.plugin.database.purge_server.side_effect = (
+            MAIN.AmbiguousPurgeTargetError(
+                "旧服",
+                [
+                    {"id": 1, "name": "旧服", "deleted_time": 1_700_000_000},
+                    {"id": 3, "name": "旧服", "deleted_time": 1_700_086_400},
+                ],
+            )
+        )
+        ambiguous = await collect_results(self.plugin.mcpurge(self.event, "旧服"))
+        self.assertIn("找到多个名为 旧服 的已删除服务器", ambiguous[0])
+        self.assertIn("[1]旧服", ambiguous[0])
+        self.assertIn("[3]旧服", ambiguous[0])
+        self.assertIn("/mcpurge <ID>", ambiguous[0])
+
+        self.plugin.database.purge_server.reset_mock()
+        self.plugin.database.purge_server.side_effect = None
+        self.plugin.database.purge_server.return_value = None
+        missing = await collect_results(self.plugin.mcpurge(self.event, "999"))
+        self.assertIn("无法彻底删除 999", missing[0])
+
+    async def test_mcids_lists_active_and_deleted_servers_and_supports_child_scope(self):
+        self.plugin.database.get_all_servers.return_value = {
+            "1": {
+                "id": 1,
+                "name": "旧周目",
+                "host": "old.example.com",
+                "deleted_time": 1_700_000_000,
+            },
+            "2": {
+                "id": 2,
+                "name": "新周目",
+                "host": "new.example.com",
+                "deleted_time": None,
+            },
+        }
+
+        results = await collect_results(self.plugin.mcids(self.event))
+
+        self.assertEqual(len(results), 1)
+        self.assertIn("共 2 台，在用 1 台，已删除 1 台", results[0])
+        self.assertIn("[1]旧周目 - 已删除（", results[0])
+        self.assertIn("[2]新周目 - 在用", results[0])
+        self.plugin.database.get_all_servers.assert_awaited_once_with(
+            TEST_SCOPE_ID,
+            include_deleted=True,
+        )
+
+        # 绑定子群读取主群 scope
+        configure_group_sharing(self.plugin)
+        main_scope = "session:adapter-a:GroupMessage:10000"
+        self.plugin.database.get_all_servers.reset_mock()
+        child_results = await collect_results(self.plugin.mcids(self.event))
+        self.assertIn("[1]旧周目 - 已删除（", child_results[0])
+        self.plugin.database.get_all_servers.assert_awaited_once_with(
+            main_scope,
+            include_deleted=True,
+        )
+
+        # 超长列表按上限截断
+        self.plugin.database.get_all_servers.return_value = {
+            str(index): {
+                "id": index,
+                "name": f"超长服务器名称_{index:03d}_" + "x" * 20,
+                "host": f"s{index}.example.com",
+                "deleted_time": 1_700_000_000 + index * 60,
+            }
+            for index in range(1, 150)
+        }
+        bounded = await collect_results(self.plugin.mcids(self.event))
+        self.assertIn("台服务器未显示", bounded[0])
+        self.assertLessEqual(len(bounded[0]), MAIN.MAX_SERVER_IDS_TEXT_LENGTH + 40)
 
     async def test_child_read_commands_use_main_scope_without_cleanup(self):
         configure_group_sharing(self.plugin)
@@ -582,6 +696,7 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
                     self.plugin.mcadd(self.event, "新服", "new.example.com")
                 ),
                 await collect_results(self.plugin.mcdel(self.event, "1")),
+                await collect_results(self.plugin.mcpurge(self.event, "1")),
                 await collect_results(
                     self.plugin.mcup(
                         self.event,
@@ -593,13 +708,17 @@ class McCommandTests(unittest.IsolatedAsyncioTestCase):
                 await collect_results(self.plugin.mccleanup(self.event)),
             ]
 
-        self.assertEqual(results, [[expected], [expected], [expected], [expected]])
+        self.assertEqual(
+            results,
+            [[expected], [expected], [expected], [expected], [expected]],
+        )
         parse_address.assert_not_called()
         self.plugin._query_server_status.assert_not_awaited()
         self.plugin.database.migrate_legacy_scope.assert_not_awaited()
         self.plugin.database.get_server_count.assert_not_awaited()
         self.plugin.database.add_server.assert_not_awaited()
         self.plugin.database.delete_server.assert_not_awaited()
+        self.plugin.database.purge_server.assert_not_awaited()
         self.plugin.database.update_server.assert_not_awaited()
         self.plugin.database.cleanup_stale_servers.assert_not_awaited()
 
@@ -1108,7 +1227,10 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
             results = await collect_results(self.plugin.mcdata(self.event, "9"))
 
         self.assertEqual(results, [["chart"]])
-        self.plugin.database.get_all_servers.assert_awaited_once_with(main_scope)
+        self.plugin.database.get_all_servers.assert_awaited_once_with(
+            main_scope,
+            include_deleted=True,
+        )
         self.plugin.database.get_trend_points.assert_awaited_once_with(
             main_scope,
             9,
@@ -1422,9 +1544,9 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_invalid_or_oversized_range_is_not_silently_clamped(self):
-        results = await collect_results(self.plugin.mcdata(self.event, "9", "366d"))
+        results = await collect_results(self.plugin.mcdata(self.event, "9", "3651d"))
 
-        self.assertEqual(results, ["时间范围不能超过 365 天。"])
+        self.assertEqual(results, ["时间范围不能超过 3650 天。"])
         self.plugin.database.get_server.assert_not_awaited()
 
     async def test_all_server_images_are_capped(self):
@@ -1476,6 +1598,175 @@ class McDataCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(results, [["chart"]])
         self.assertEqual(render.call_args.args[0], [rich_point])
+
+    async def test_all_server_mcdata_hides_soft_deleted_servers(self):
+        self.plugin.database.get_all_servers.return_value = {
+            "2": {
+                "id": 2,
+                "name": "二号服",
+                "host": "two.example.com",
+                "deleted_time": None,
+            },
+            "5": {
+                "id": 5,
+                "name": "归档服",
+                "host": "old.example.com",
+                "deleted_time": 80_000,
+            },
+        }
+        self.plugin.database.get_trend_points.return_value = [
+            types.SimpleNamespace(timestamp=99_000, count=4, resolution_minutes=1)
+        ]
+
+        with (
+            patch.object(MAIN.time, "time", return_value=100_000),
+            patch.object(
+                MAIN,
+                "generate_trend_chart_image",
+                return_value="chart",
+            ) as render,
+        ):
+            results = await collect_results(self.plugin.mcdata(self.event, "7d"))
+
+        self.assertEqual(results, [["chart"]])
+        render.assert_called_once()
+        self.assertEqual(render.call_args.args[1], "[2]二号服")
+        self.assertEqual(render.call_args.kwargs["end_time"], 100_000)
+
+    async def test_all_server_mcdata_when_only_deleted_servers_prompts_mcids(self):
+        self.plugin.database.get_all_servers.return_value = {
+            "5": {
+                "id": 5,
+                "name": "归档服",
+                "host": "old.example.com",
+                "deleted_time": 80_000,
+            }
+        }
+
+        results = await collect_results(self.plugin.mcdata(self.event))
+
+        self.assertEqual(len(results), 1)
+        self.assertIn("/mcids", results[0])
+        self.assertIn("/mcdata <ID>", results[0])
+        self.plugin.database.get_trend_points.assert_not_awaited()
+
+    async def test_mcdata_by_deleted_id_queries_range_ending_at_deleted_time(self):
+        deleted_at = 2_000_000
+        self.plugin.database.get_all_servers.return_value = {
+            "5": {
+                "id": 5,
+                "name": "归档服",
+                "host": "old.example.com",
+                "deleted_time": deleted_at,
+            }
+        }
+        self.plugin.database.get_trend_points.return_value = [
+            types.SimpleNamespace(
+                timestamp=deleted_at - 3600,
+                count=7,
+                resolution_minutes=15,
+            )
+        ]
+
+        with (
+            patch.object(MAIN.time, "time", return_value=9_000_000),
+            patch.object(
+                MAIN,
+                "generate_trend_chart_image",
+                return_value="chart",
+            ) as render,
+        ):
+            seven_days = await collect_results(
+                self.plugin.mcdata(self.event, "5", "7d")
+            )
+            default_day = await collect_results(self.plugin.mcdata(self.event, "5"))
+
+        self.assertEqual(seven_days, [["chart"]])
+        self.assertEqual(default_day, [["chart"]])
+        seven_day_start = deleted_at - 7 * 24 * 3600
+        one_day_start = deleted_at - 24 * 3600
+        self.assertEqual(
+            self.plugin.database.get_trend_points.await_args_list,
+            [
+                call(
+                    TEST_SCOPE_ID,
+                    5,
+                    seven_day_start,
+                    deleted_at,
+                    interval_seconds=120,
+                ),
+                call(
+                    TEST_SCOPE_ID,
+                    5,
+                    one_day_start,
+                    deleted_at,
+                    interval_seconds=120,
+                ),
+            ],
+        )
+        self.assertEqual(
+            self.plugin.database.get_trend_gaps.await_args_list,
+            [
+                call(TEST_SCOPE_ID, 5, seven_day_start, deleted_at),
+                call(TEST_SCOPE_ID, 5, one_day_start, deleted_at),
+            ],
+        )
+        self.assertEqual(
+            render.call_args_list[0].kwargs["range_label"],
+            "7 天（截至删除）",
+        )
+        self.assertEqual(render.call_args_list[0].kwargs["end_time"], deleted_at)
+        self.assertEqual(
+            render.call_args_list[1].kwargs["range_label"],
+            "24 小时（截至删除）",
+        )
+        self.assertEqual(render.call_args_list[1].kwargs["end_time"], deleted_at)
+
+    async def test_mcdata_by_name_ignores_soft_deleted_servers(self):
+        self.plugin.database.get_all_servers.return_value = {
+            "1": {
+                "id": 1,
+                "name": "主服",
+                "host": "main.example.com",
+                "deleted_time": 50_000,
+            },
+            "2": {
+                "id": 2,
+                "name": "主服",
+                "host": "main.example.com",
+                "deleted_time": None,
+            },
+            "3": {
+                "id": 3,
+                "name": "已退役服",
+                "host": "retired.example.com",
+                "deleted_time": 60_000,
+            },
+        }
+        self.plugin.database.get_trend_points.return_value = [
+            types.SimpleNamespace(timestamp=99_000, count=5, resolution_minutes=15)
+        ]
+
+        with (
+            patch.object(MAIN.time, "time", return_value=100_000),
+            patch.object(
+                MAIN,
+                "generate_trend_chart_image",
+                return_value="chart",
+            ) as render,
+        ):
+            active_hit = await collect_results(
+                self.plugin.mcdata(self.event, "主服", "7d")
+            )
+            deleted_name_miss = await collect_results(
+                self.plugin.mcdata(self.event, "已退役服", "7d")
+            )
+
+        self.assertEqual(active_hit, [["chart"]])
+        render.assert_called_once()
+        self.assertEqual(render.call_args.args[1], "[2]主服")
+        self.assertEqual(render.call_args.kwargs["end_time"], 100_000)
+        self.assertEqual(deleted_name_miss, ["没有找到服务器 已退役服"])
 
 
 class SamplingLifecycleTests(unittest.IsolatedAsyncioTestCase):
@@ -2382,10 +2673,12 @@ class AstrBotCommandContractTests(unittest.TestCase):
                 "/mchelp",
                 "/mc",
                 "/mclist",
+                "/mcids",
                 "/mcdata",
                 "/mcget",
                 "/mcadd",
                 "/mcdel",
+                "/mcpurge",
                 "/mcup",
                 "/mccleanup",
                 "/mcrun",
@@ -2396,6 +2689,10 @@ class AstrBotCommandContractTests(unittest.TestCase):
             "管理员查询命令（绑定子群可用）",
             "服务器管理命令（仅 AstrBot 管理员，绑定子群不可用）",
             "列出服务器 ID、名称和地址",
+            "列出全部服务器 ID 与状态",
+            "最长 3650 天",
+            "时间范围截至删除时刻倒查",
+            "彻底删除（真删除）",
             "force=True 只跳过连通性预检",
             "私网访问保护",
             "单个纯数字命中服务器 ID 时查询该服，否则作为全服小时数",
@@ -2462,6 +2759,7 @@ class AstrBotCommandContractTests(unittest.TestCase):
         required_parameters = {
             "mcadd": ("name", "host"),
             "mcdel": ("identifier",),
+            "mcpurge": ("identifier",),
             "mcget": ("identifier",),
             "mcup": ("identifier",),
         }
@@ -2473,7 +2771,7 @@ class AstrBotCommandContractTests(unittest.TestCase):
                     self.assertIs(signature.parameters[parameter_name].annotation, str)
 
     def test_frozen_command_filter_rejects_missing_required_arguments(self):
-        for method_name in ("mcadd", "mcdel", "mcget", "mcup"):
+        for method_name in ("mcadd", "mcdel", "mcpurge", "mcget", "mcup"):
             with self.subTest(method=method_name):
                 with self.assertRaisesRegex(ValueError, "必要参数缺失"):
                     astrbot_426_parse_params(

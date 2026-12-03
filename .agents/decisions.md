@@ -347,3 +347,15 @@
 - 决定：目标 GitHub 公开仓库定为 `https://github.com/KNaiFen/astrbot_plugin_mc_tools` 并回填 `metadata.yaml` 的 `repo` 字段；本地原有完整开发分支改为 `dev`，新建独立纯净发布分支 `main` 仅包含插件运行代码（`main.py`、`script/`、`resource/`）、元数据与依赖（`metadata.yaml`、`_conf_schema.json`、`requirements.txt`）及面向用户文档（`README.md`、`CHANGELOG.md`、`LICENSE`、`.gitignore`、`.gitattributes`），排除 `docs/`、`AGENTS.md`、`.agents/`、`tests/`、`requirements-dev.txt` 与 `.github/`。
 - 原因：AstrBot 直接拉取默认分支 `main` 安装插件，保持 `main` 目录与历史纯净可减少无关开发文档干扰；完整研发文档、测试套件、CI 与 Agent 持久记忆统一沉淀在 `dev` 分支，兼顾维护体验与分发整洁度。
 - 影响：本决定取代 2026-07-19 “清空旧项目仓库地址” 中 `repo` 留空的过渡状态；后续每次在 `dev` 完成发版后，再将运行代码与用户文档同步生成 `main` 发布快照提交。
+
+## 2026-12-03：schema v7 引入服务器软删除归档、/mcids 与 /mcpurge
+
+- 决定：SQLite schema 升级到 `7`，`servers` 增加 `deleted_time` 软删除列，并将名称和地址的唯一约束改为仅限在用行的部分唯一索引（`WHERE deleted_time IS NULL`）；`/mcdel` 与 10 天失联清理改为软删除并关闭开放 `trend_gaps`，保留全部历史数据、移出 `/mc`/`/mclist`/全服 `/mcdata`、停止采样且释放 50 台在用配额；新建服务器继续沿 `scopes.next_id` 单调递增，允许复用已归档服务器的名称和地址。新增 `/mcids` 列出全部在用与已删除 ID，新增仅管理员在主群/独立群可用的 `/mcpurge <ID 或精确名称>` 执行真正级联物理删除（不回收 ID，多台重名已删除服务器要求指定 ID）。`/mcdata` 指定已删除 ID 查询时，时间窗口自动截至 `deleted_time` 倒查并标注“截至删除”。
+- 原因：旧版 `/mcdel` 直接外键级联删除，周目结束或下线停服后多年在线历史会随之丢失；改为默认软删除归档 + 显式 `/mcpurge` 真删除，既避免下线服污染日常 `/mc` 和全服图表，又保留完整历史回溯能力，同时仍给管理员彻底释放空间和清理误建服的出口。
+- 影响：本决定取代早期 “`/mcdel` 直接级联删除历史” 的约定；v6 → v7 升级在重建 `servers` 表期间必须在事务外临时关闭 `PRAGMA foreign_keys` 并于提交前执行 `PRAGMA foreign_key_check`，防止 `DROP TABLE servers` 误触发 `ON DELETE CASCADE` 清空历史趋势和故障区间。
+
+## 2026-12-03：/mcdata 查询上限放宽至 3650 天并补齐多年 X 轴刻度
+
+- 决定：`/mcdata` 时间范围上限由 `365d` 放宽至 `3650d`（10 年 / `87600h`）；`build_natural_time_ticks` 针对多跨年窗口补充 `2~4 年` 半年刻度（`YYYY-01` / `07月`）与 `> 4 年` 按年刻度（`YYYY年`），`capsule_bars` 对 `3650d` 自动选用 `42 天` 分桶（约 87 根）并配合跨年背景带呈现。
+- 原因：60 分钟层数据本身永久保留，配合服务器软删除归档后，长期运行的周目服需要跨多年回溯历史，原 `365d` 硬限制和单月 X 轴刻度无法满足多年展示需求。
+- 影响：`script/mcdata_args.py`、`script/trend_chart.py`、帮助文本及测试同步更新至 `3650d`，不改变现有 `<= 365d` 窗口的视觉和分桶行为。

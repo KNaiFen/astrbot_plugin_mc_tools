@@ -803,7 +803,7 @@ def build_natural_time_ticks(
                 if start_ts <= ts <= end_ts:
                     ticks.append((ts, candidate.strftime("%m-%d")))
             current = _next_month_start(current)
-    else:
+    elif duration <= 2 * 365 * DAY_SECONDS:
         spans_years = start_dt.year != end_dt.year
         current = datetime(start_dt.year, start_dt.month, 1, tzinfo=SHANGHAI_TZ)
         while current <= end_dt:
@@ -815,6 +815,28 @@ def build_natural_time_ticks(
                     label = current.strftime("%m月")
                 ticks.append((ts, label))
             current = _next_month_start(current)
+    elif duration <= 4 * 365 * DAY_SECONDS:
+        year = start_dt.year
+        while year <= end_dt.year:
+            for month in (1, 7):
+                candidate = datetime(year, month, 1, tzinfo=SHANGHAI_TZ)
+                ts = int(candidate.timestamp())
+                if start_ts <= ts <= end_ts:
+                    label = (
+                        candidate.strftime("%Y-%m")
+                        if month == 1 or not ticks
+                        else "07月"
+                    )
+                    ticks.append((ts, label))
+            year += 1
+    else:
+        year = start_dt.year
+        while year <= end_dt.year:
+            candidate = datetime(year, 1, 1, tzinfo=SHANGHAI_TZ)
+            ts = int(candidate.timestamp())
+            if start_ts <= ts <= end_ts:
+                ticks.append((ts, f"{year}年"))
+            year += 1
 
     if len(ticks) < 2:
         ticks = [
