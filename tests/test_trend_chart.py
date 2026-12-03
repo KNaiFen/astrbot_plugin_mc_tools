@@ -30,7 +30,9 @@ from script.trend_chart import (
     build_time_band_dividers,
     calculate_capsule_bar_interval,
     calculate_query_interval,
+    detect_mixed_sparse_annotations,
     filter_points_in_gaps,
+    format_active_duration,
     format_axis_timestamp,
     generate_trend_chart_image,
     max_data_points_for_width,
@@ -41,6 +43,7 @@ from script.trend_chart import (
     select_time_labels,
     should_show_points,
     split_series_on_gaps,
+    time_band_label,
 )
 
 
@@ -183,6 +186,140 @@ class TrendChartTests(unittest.TestCase):
                 datetime(2026, 1, 1, 0, tzinfo=SHANGHAI),
             ],
         )
+
+        # 周期文字标签与四级区间严格对应
+        self.assertIsNone(time_band_label(24 * 3600))
+        self.assertEqual(time_band_label(2 * 24 * 3600), "跨日带")
+        self.assertEqual(time_band_label(8 * 24 * 3600), "跨日带")
+        self.assertEqual(time_band_label(14 * 24 * 3600), "跨周带")
+        self.assertEqual(time_band_label(56 * 24 * 3600), "跨周带")
+        self.assertEqual(time_band_label(60 * 24 * 3600), "跨月带")
+        self.assertEqual(time_band_label(365 * 24 * 3600), "跨月带")
+        self.assertEqual(time_band_label(366 * 24 * 3600), "跨年带")
+
+    def test_format_active_duration_promotes_units_cleanly(self):
+        self.assertEqual(format_active_duration(0), "0 分钟")
+        self.assertEqual(format_active_duration(0.4), "约1分钟")
+        self.assertEqual(format_active_duration(25, compact=True), "25分钟")
+        self.assertEqual(format_active_duration(59.4, compact=True), "59分钟")
+        self.assertEqual(format_active_duration(59.6, compact=True), "1小时")
+        self.assertEqual(format_active_duration(150, compact=True), "2.5小时")
+        self.assertEqual(format_active_duration(12 * 60, compact=True), "12小时")
+        self.assertEqual(format_active_duration(23.6 * 60, compact=True), "1天")
+        self.assertEqual(format_active_duration(36 * 60, compact=True), "1.5天")
+        self.assertEqual(format_active_duration(84 * 60, compact=True), "3.5天")
+        self.assertEqual(format_active_duration(11 * 24 * 60, compact=True), "11天")
+        # KPI 阈值 48 小时：36 小时保留小时，48 小时起进位为天
+        self.assertEqual(
+            format_active_duration(36 * 60, day_threshold_hours=48.0),
+            "36 小时",
+        )
+        self.assertEqual(
+            format_active_duration(48 * 60, day_threshold_hours=48.0),
+            "2 天",
+        )
+        self.assertEqual(
+            format_active_duration(128 * 24 * 60, day_threshold_hours=48.0),
+            "128 天",
+        )
+
+    def test_detect_mixed_sparse_annotations_handles_isolated_lull_and_diurnal_control(
+        self,
+    ):
+        end = int(datetime(2026, 12, 3, 12, 0, tzinfo=SHANGHAI).timestamp())
+        day = 24 * 3600
+        left, right = 140.0, 1920.0
+        scale = 2
+
+        def make_x_at(start_ts: int, dur: int):
+            return lambda ts: left + (right - left) * (ts - start_ts) / dur
+
+        # 1) 7 天常态活跃（每晚休眠 6 小时）：不应误标稀疏注释
+        start_7d = end - 7 * day
+        bars_7d = []
+        for idx in range(84):
+            ts = start_7d + idx * 7200 + 3600
+            hod = datetime.fromtimestamp(ts, SHANGHAI).hour
+            if 2 <= hod < 8:
+                bars_7d.append(
+                    TrendSeriesPoint(ts, 0, 120, 0, 0.0, 0.0, 120, True)
+                )
+            else:
+                bars_7d.append(
+                    TrendSeriesPoint(ts, 8, 120, 2, 5.0, 120.0, 120, True)
+                )
+        self.assertEqual(
+            detect_mixed_sparse_annotations(
+                bars_7d,
+                start_time=start_7d,
+                end_time=end,
+                bar_interval=7200,
+                x_at=make_x_at(start_7d, 7 * day),
+                left=left,
+                right=right,
+                bar_w=15.0,
+                scale=scale,
+            ),
+            [],
+        )
+
+        # 2) 365 天混密：旺季 + 中段孤立 3.5 天假期 + 末尾连续 12 周低占空稀疏期
+        start_365d = end - 365 * day
+        week = 7 * day
+        bars_365d = []
+        for idx in range(52):
+            ts = start_365d + idx * week + week // 2
+            if idx < 12 or 26 <= idx < 35:
+                bars_365d.append(
+                    TrendSeriesPoint(ts, 16, 10080, 2, 7.0, 7200.0, 10080, True)
+                )
+            elif idx == 19:
+                bars_365d.append(
+                    TrendSeriesPoint(ts, 9, 10080, 0, 3.0, 5040.0, 10080, True)
+                )
+            elif idx >= 36:
+                bars_365d.append(
+                    TrendSeriesPoint(ts, 3, 10080, 0, 0.05, 30.0, 10080, True)
+                )
+            else:
+                bars_365d.append(
+                    TrendSeriesPoint(ts, 0, 10080, 0, 0.0, 0.0, 10080, True)
+                )
+        annots_365d = detect_mixed_sparse_annotations(
+            bars_365d,
+            start_time=start_365d,
+            end_time=end,
+            bar_interval=week,
+            x_at=make_x_at(start_365d, 365 * day),
+            left=left,
+            right=right,
+            bar_w=24.0,
+            scale=scale,
+        )
+        self.assertEqual([a.kind for a in annots_365d], ["isolated", "lull"])
+        self.assertEqual(annots_365d[0].text, "9人 · 约3.5天")
+        self.assertIn("稀疏期 · 峰3人 · 累计约8小时", annots_365d[1].text)
+
+        # 3) 旧版无统计完整度孤立点不伪造时长
+        legacy_bars = [
+            *bars_365d[:12],
+            TrendSeriesPoint(
+                start_365d + 35 * week + week // 2, 6, 10080, stats_complete=False
+            ),
+        ]
+        legacy_annots = detect_mixed_sparse_annotations(
+            legacy_bars,
+            start_time=start_365d,
+            end_time=end,
+            bar_interval=week,
+            x_at=make_x_at(start_365d, 365 * day),
+            left=left,
+            right=right,
+            bar_w=24.0,
+            scale=scale,
+        )
+        self.assertEqual(len(legacy_annots), 1)
+        self.assertEqual(legacy_annots[0].text, "峰值 6人")
 
     def test_query_interval_uses_plot_width_and_nice_steps(self):
         max_points = max_data_points_for_width(1000)
@@ -892,6 +1029,14 @@ class TrendChartTests(unittest.TestCase):
             for x in range(PLOT_LEFT_PIXELS, capsule_30d_img.width - 40)
         )
         self.assertGreater(avg_30d_pixels, 200)
+
+        # 检查右下角单柱时长与背景周期说明已渲染（非纯卡片背景色）
+        meta_pixels = sum(
+            not near_color(capsule_30d_img.getpixel((x, y)), CARD_BG, tolerance=12)
+            for y in range(capsule_30d_img.height - 38, capsule_30d_img.height - 20)
+            for x in range(capsule_30d_img.width - 180, capsule_30d_img.width - 40)
+        )
+        self.assertGreater(meta_pixels, 40)
 
         # 60 天边界非整日窗口（起点 20:00 UTC+8，首桶中点落在窗口外）：边缘胶囊按未裁剪中心投影，与次日柱保留干净空隙
         start_edge = int(datetime(2026, 5, 21, 20, 0, tzinfo=SHANGHAI).timestamp())

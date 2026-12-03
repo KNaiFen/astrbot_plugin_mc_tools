@@ -38,6 +38,8 @@ WEEK_DIVIDER_MAX_DURATION_SECONDS = 8 * 7 * DAY_SECONDS
 MONTH_DIVIDER_MAX_DURATION_SECONDS = 365 * DAY_SECONDS
 MAX_SPARSE_BADGES = 6
 MAX_SHORT_SPARSE_BADGES = 4
+MAX_MIXED_SPARSE_BADGES = 4
+MIXED_SPARSE_LOW_DUTY_RATIO = 0.04
 
 # 全跨度统一胶囊柱分桶：全部严格整除 24 小时（分钟档整除 60 分钟）或为 24 小时整数倍
 _CAPSULE_BAR_INTERVALS_SECONDS = (
@@ -145,6 +147,17 @@ class _SparseCluster:
     end_timestamp: int
 
 
+@dataclass(frozen=True)
+class MixedSparseAnnotation:
+    center_x: float
+    anchor_count: float
+    text: str
+    priority: float
+    kind: str
+    span_x0: float
+    span_x1: float
+
+
 def build_target_timestamps(
     start_time: int | float,
     end_time: int | float,
@@ -189,6 +202,20 @@ def build_day_divider_timestamps(
             dividers.append(timestamp)
         candidate_date += timedelta(days=1)
     return dividers
+
+
+def time_band_label(duration_seconds: int | float) -> str | None:
+    """返回当前跨度对应的背景交替带周期说明（不足 2 天返回 None）。"""
+    duration = float(duration_seconds)
+    if duration < DAY_DIVIDER_MIN_DURATION_SECONDS:
+        return None
+    if duration <= DAY_DIVIDER_MAX_DURATION_SECONDS:
+        return "跨日带"
+    if duration <= WEEK_DIVIDER_MAX_DURATION_SECONDS:
+        return "跨周带"
+    if duration <= MONTH_DIVIDER_MAX_DURATION_SECONDS:
+        return "跨月带"
+    return "跨年带"
 
 
 def build_time_band_dividers(
@@ -657,18 +684,37 @@ def format_interval(interval_seconds: int) -> str:
     return f"{interval} 秒"
 
 
-def format_active_duration(active_minutes: float) -> str:
+def format_active_duration(
+    active_minutes: float,
+    *,
+    day_threshold_hours: float = 24.0,
+    compact: bool = False,
+) -> str:
+    """按实际有人时长动态进位单位（分钟 → 小时 → 天），避免 60 分钟或数千小时的边界别扭。"""
     minutes = max(0.0, float(active_minutes))
+    sep = "" if compact else " "
     if minutes <= 0:
-        return "0 分钟"
+        return f"0{sep}分钟"
     if minutes < 1.0:
         return "约1分钟"
-    if minutes < 60.0:
-        return f"{round(minutes)} 分钟"
+    if minutes < 59.5:
+        return f"{round(minutes)}{sep}分钟"
     hours = minutes / 60.0
-    if hours < 100.0:
-        return f"{hours:.1f} 小时"
-    return f"{round(hours)} 小时"
+    hour_cutoff = (
+        day_threshold_hours - 0.5
+        if day_threshold_hours >= 10.0
+        else day_threshold_hours
+    )
+    if hours < hour_cutoff:
+        if hours < 10.0:
+            value = f"{hours:.1f}".rstrip("0").rstrip(".")
+            return f"{value}{sep}小时"
+        return f"{round(hours)}{sep}小时"
+    days = hours / 24.0
+    if days < 10.0:
+        value = f"{days:.1f}".rstrip("0").rstrip(".")
+        return f"{value}{sep}天"
+    return f"{round(days)}{sep}天"
 
 
 def format_axis_timestamp(timestamp: int | float, duration_seconds: int) -> str:
@@ -970,7 +1016,10 @@ def _format_active_kpi(
             for point in complete_points
             if point.active_minutes is not None
         )
-        duration_text = format_active_duration(active_minutes)
+        duration_text = format_active_duration(
+            active_minutes,
+            day_threshold_hours=48.0,
+        )
         ratio_pct = active_minutes / max(1.0, duration_seconds / 60.0) * 100.0
         if active_minutes <= 0:
             pct_text = "0%"
@@ -988,7 +1037,11 @@ def _format_active_kpi(
             for point in complete_points
             if point.active_minutes is not None
         )
-        return "新记录有人", format_active_duration(active_minutes), AVG_COLOR
+        return (
+            "新记录有人",
+            format_active_duration(active_minutes, day_threshold_hours=48.0),
+            AVG_COLOR,
+        )
 
     if series:
         return "有效数据桶", f"{len(series)} 个", MUTED
@@ -1057,7 +1110,11 @@ def _draw_cluster_badges(
     placed_boxes: list[tuple[float, float, float, float]] = []
     for cluster in sorted(prioritized, key=lambda item: item.center_x):
         if cluster.stats_complete:
-            dur_text = format_active_duration(cluster.active_minutes)
+            dur_text = format_active_duration(
+                cluster.active_minutes,
+                day_threshold_hours=24.0,
+                compact=True,
+            )
             if not dur_text.startswith("约"):
                 dur_text = f"约{dur_text}"
             badge_text = f"{cluster.peak_count}人 · {dur_text}"
@@ -1094,6 +1151,272 @@ def _draw_cluster_badges(
         draw.text(
             (px + 7 * scale - tx, py + 4 * scale - ty),
             badge_text,
+            fill=(*BADGE_TEXT, 255),
+            font=font,
+        )
+
+
+def detect_mixed_sparse_annotations(
+    all_bar_points: Sequence[TrendSeriesPoint],
+    *,
+    start_time: int,
+    end_time: int,
+    bar_interval: int,
+    x_at: Any,
+    left: float,
+    right: float,
+    bar_w: float,
+    scale: int,
+) -> list[MixedSparseAnnotation]:
+    """在密疏混合胶囊柱图中识别两类稀疏区域并生成动态单位标注：
+
+    1. 孤立稀疏事件簇（<=3 柱宽且左右留白均 >= 44px 且 >= 2.4 格）：标 `{峰}人 · 约{分钟/小时/天}`；
+    2. 连续低占空稀疏段（>=4 根、单柱活跃占比 <=4%、跨度 >=85px）：标 `稀疏期 · 峰{峰}人 · 累计约{时长}`。
+    """
+    nonzero = [point for point in all_bar_points if point.count > 0]
+    if not nonzero:
+        return []
+
+    duration = max(1, int(end_time) - int(start_time))
+    plot_width = max(1.0, float(right) - float(left))
+    slot_px = plot_width * (bar_interval / duration)
+    isolation_px = max(44.0 * scale, slot_px * 2.4)
+
+    def slot_of(point: TrendSeriesPoint) -> int:
+        return (point.timestamp + SHANGHAI_OFFSET_SECONDS) // bar_interval
+
+    def is_low_duty(point: TrendSeriesPoint) -> bool:
+        if (
+            point.stats_complete
+            and point.active_minutes is not None
+            and point.weight_minutes
+        ):
+            return (
+                point.active_minutes / max(1, point.weight_minutes)
+            ) <= MIXED_SPARSE_LOW_DUTY_RATIO
+        return False
+
+    groups: list[list[TrendSeriesPoint]] = []
+    for point in nonzero:
+        if not groups or (slot_of(point) - slot_of(groups[-1][-1])) > 2:
+            groups.append([point])
+        else:
+            groups[-1].append(point)
+
+    annotations: list[MixedSparseAnnotation] = []
+    max_chart_count = max(point.count for point in nonzero)
+
+    for index, group in enumerate(groups):
+        gx0 = float(x_at(group[0].timestamp))
+        gx1 = float(x_at(group[-1].timestamp))
+        span_slots = slot_of(group[-1]) - slot_of(group[0]) + 1
+
+        left_gap = (
+            gx0 - float(x_at(groups[index - 1][-1].timestamp))
+            if index > 0
+            else float("inf")
+        )
+        right_gap = (
+            float(x_at(groups[index + 1][0].timestamp)) - gx1
+            if index + 1 < len(groups)
+            else float("inf")
+        )
+
+        is_isolated = (
+            span_slots <= 3
+            and (gx1 - gx0) <= max(slot_px * 2.5, 40.0 * scale)
+            and left_gap >= isolation_px
+            and right_gap >= isolation_px
+        )
+        if is_isolated:
+            peak_pt = max(group, key=lambda item: item.count)
+            complete = all(
+                item.stats_complete and item.active_minutes is not None
+                for item in group
+            )
+            if complete:
+                total_mins = sum(
+                    float(item.active_minutes)
+                    for item in group
+                    if item.active_minutes is not None
+                )
+                dur_text = format_active_duration(
+                    total_mins,
+                    day_threshold_hours=24.0,
+                    compact=True,
+                )
+                if not dur_text.startswith("约"):
+                    dur_text = f"约{dur_text}"
+                label = f"{peak_pt.count}人 · {dur_text}"
+            else:
+                label = f"峰值 {peak_pt.count}人"
+            annotations.append(
+                MixedSparseAnnotation(
+                    center_x=float(x_at(peak_pt.timestamp)),
+                    anchor_count=float(peak_pt.count),
+                    text=label,
+                    priority=100.0 + float(peak_pt.count),
+                    kind="isolated",
+                    span_x0=max(left, gx0 - bar_w / 2.0),
+                    span_x1=min(right, gx1 + bar_w / 2.0),
+                )
+            )
+            continue
+
+        # 宽群体内部：提取连续极低占空比长草段（如 365 天淡季）
+        low_runs: list[list[TrendSeriesPoint]] = []
+        for point in group:
+            if is_low_duty(point) and point.count <= max(4, max_chart_count * 0.45):
+                if not low_runs or (slot_of(point) - slot_of(low_runs[-1][-1])) > 2:
+                    low_runs.append([point])
+                else:
+                    low_runs[-1].append(point)
+        for run in low_runs:
+            rx0 = float(x_at(run[0].timestamp))
+            rx1 = float(x_at(run[-1].timestamp))
+            if len(run) >= 4 and (rx1 - rx0) >= 85.0 * scale:
+                peak_pt = max(run, key=lambda item: item.count)
+                total_mins = sum(
+                    float(item.active_minutes)
+                    for item in run
+                    if item.active_minutes is not None
+                )
+                dur_text = format_active_duration(
+                    total_mins,
+                    day_threshold_hours=24.0,
+                    compact=True,
+                )
+                if not dur_text.startswith("约"):
+                    dur_text = f"约{dur_text}"
+                annotations.append(
+                    MixedSparseAnnotation(
+                        center_x=(rx0 + rx1) / 2.0,
+                        anchor_count=float(max(item.count for item in run)),
+                        text=f"稀疏期 · 峰{peak_pt.count}人 · 累计{dur_text}",
+                        priority=50.0 + (rx1 - rx0) / max(1, scale),
+                        kind="lull",
+                        span_x0=max(left, rx0 - bar_w / 2.0),
+                        span_x1=min(right, rx1 + bar_w / 2.0),
+                    )
+                )
+
+    return annotations
+
+
+def _draw_mixed_sparse_annotations(
+    draw: ImageDraw.ImageDraw,
+    annotations: Sequence[MixedSparseAnnotation],
+    *,
+    nonzero_points: Sequence[TrendSeriesPoint],
+    max_badges: int,
+    x_at: Any,
+    y_at: Any,
+    y_maximum: int,
+    left: float,
+    right: float,
+    top: float,
+    scale: int,
+    font: ImageFont.ImageFont,
+) -> None:
+    prioritized = sorted(
+        annotations,
+        key=lambda item: (-item.priority, item.center_x),
+    )[:max_badges]
+    placed_boxes: list[tuple[float, float, float, float]] = []
+
+    for annot in sorted(prioritized, key=lambda item: item.center_x):
+        tw, th, tx, ty = _text_metrics(draw, annot.text, font)
+        pw = tw + 14 * scale
+        ph = th + 8 * scale
+        px = min(right - pw, max(left, annot.center_x - pw / 2.0))
+
+        # 避让下方相邻的密集高柱，防止胶囊压住高柱顶部
+        local_max = annot.anchor_count
+        for point in nonzero_points:
+            bx = float(x_at(point.timestamp))
+            if px - 6 * scale <= bx <= px + pw + 6 * scale:
+                local_max = max(local_max, float(point.count))
+        if local_max > annot.anchor_count + max(2.0, y_maximum * 0.25):
+            left_tall = any(
+                point.count > annot.anchor_count + 2
+                for point in nonzero_points
+                if px - 6 * scale <= float(x_at(point.timestamp)) < annot.center_x
+            )
+            right_tall = any(
+                point.count > annot.anchor_count + 2
+                for point in nonzero_points
+                if annot.center_x < float(x_at(point.timestamp)) <= px + pw + 6 * scale
+            )
+            if left_tall and not right_tall:
+                px = min(right - pw, annot.center_x - 8 * scale)
+            elif right_tall and not left_tall:
+                px = max(left, annot.center_x - pw + 8 * scale)
+            local_max = annot.anchor_count
+            for point in nonzero_points:
+                bx = float(x_at(point.timestamp))
+                if px - 4 * scale <= bx <= px + pw + 4 * scale:
+                    local_max = max(local_max, float(point.count))
+
+        py = max(top + 4 * scale, y_at(local_max) - ph - 10 * scale)
+        for _attempt in range(2):
+            collides = any(
+                not (
+                    px + pw + 6 * scale <= bx0
+                    or px >= bx1 + 6 * scale
+                    or py + ph + 4 * scale <= by0
+                    or py >= by1 + 4 * scale
+                )
+                for bx0, by0, bx1, by1 in placed_boxes
+            )
+            if not collides:
+                break
+            py = max(top + 4 * scale, py - ph - 6 * scale)
+        else:
+            continue
+        placed_boxes.append((px, py, px + pw, py + ph))
+
+        if annot.kind == "lull":
+            bracket_y = py + ph + 4 * scale
+            draw.line(
+                (annot.span_x0, bracket_y, annot.span_x1, bracket_y),
+                fill=(*PEAK_COLOR, 95),
+                width=scale,
+            )
+            draw.line(
+                (annot.span_x0, bracket_y, annot.span_x0, bracket_y + 4 * scale),
+                fill=(*PEAK_COLOR, 95),
+                width=scale,
+            )
+            draw.line(
+                (annot.span_x1, bracket_y, annot.span_x1, bracket_y + 4 * scale),
+                fill=(*PEAK_COLOR, 95),
+                width=scale,
+            )
+            mid_x = min(annot.span_x1, max(annot.span_x0, px + pw / 2.0))
+            draw.line(
+                (mid_x, py + ph, mid_x, bracket_y),
+                fill=(*PEAK_COLOR, 95),
+                width=scale,
+            )
+        else:
+            peak_y = float(y_at(annot.anchor_count))
+            if py + ph + 2 * scale < peak_y - 3 * scale:
+                draw.line(
+                    (annot.center_x, py + ph + scale, annot.center_x, peak_y - 3 * scale),
+                    fill=(*PEAK_COLOR, 110),
+                    width=scale,
+                )
+
+        draw.rounded_rectangle(
+            (px, py, px + pw, py + ph),
+            radius=6 * scale,
+            fill=(*BADGE_BG, 238),
+            outline=(*PEAK_COLOR, 155),
+            width=scale,
+        )
+        draw.text(
+            (px + 7 * scale - tx, py + 4 * scale - ty),
+            annot.text,
             fill=(*BADGE_TEXT, 255),
             font=font,
         )
@@ -1314,6 +1637,7 @@ def generate_trend_chart_image(
 
     runs = split_series_on_gaps(series, explicit_gaps=explicit_gaps)
 
+    bar_interval: int | None = None
     if chart_mode == "sparse_impulse":
         nonzero_points = [point for point in series if point.count > 0]
         for point in nonzero_points:
@@ -1433,7 +1757,7 @@ def generate_trend_chart_image(
                         fill=(*AVG_COLOR, 218),
                     )
 
-        # 极稀疏场景（如长草服查 24h，或聚合后仅余少数孤立柱）在峰顶自动附带时长胶囊
+        # 极稀疏场景（如长草服查 24h）或在密疏混合图中，给稀疏区域自动附带动态时长标注胶囊
         if nonzero_bar_points:
             short_nonzero_ratio = len(nonzero_bar_points) / max(1, len(all_bar_points))
             short_clusters = _build_sparse_clusters(
@@ -1456,6 +1780,33 @@ def generate_trend_chart_image(
                     scale=scale,
                     font=badge_font,
                 )
+            else:
+                mixed_annotations = detect_mixed_sparse_annotations(
+                    all_bar_points,
+                    start_time=int(start_time),
+                    end_time=int(end_time),
+                    bar_interval=bar_interval,
+                    x_at=x_at,
+                    left=left,
+                    right=right,
+                    bar_w=bar_w,
+                    scale=scale,
+                )
+                if mixed_annotations:
+                    _draw_mixed_sparse_annotations(
+                        ov,
+                        mixed_annotations,
+                        nonzero_points=nonzero_bar_points,
+                        max_badges=MAX_MIXED_SPARSE_BADGES,
+                        x_at=x_at,
+                        y_at=y_at,
+                        y_maximum=y_maximum,
+                        left=left,
+                        right=right,
+                        top=top,
+                        scale=scale,
+                        font=badge_font,
+                    )
 
     # 4) 底部精致健康状态条（取代 -1 刻度：底灰无数据 -> 深绿正常在线 -> 珊瑚红故障）
     strip_y0 = bottom + STATUS_STRIP_GAP * scale
@@ -1551,6 +1902,26 @@ def generate_trend_chart_image(
             font=badge_font,
         )
         legend_x += tw + 30 * scale
+
+    # 右下角写明单柱时长与背景周期说明（与左侧图例保留足够间距才绘制）
+    meta_parts: list[str] = []
+    if bar_interval is not None:
+        meta_parts.append(f"每柱 {format_interval(bar_interval)}")
+    else:
+        meta_parts.append(f"统计粒度 {format_interval(display_interval)}")
+    band_caption = time_band_label(duration_seconds)
+    if band_caption and band_dividers:
+        meta_parts.append(band_caption)
+    meta_text = " · ".join(meta_parts)
+    mw, mh, mx, my = _text_metrics(draw, meta_text, badge_font)
+    meta_x = right - mw
+    if meta_x >= legend_x + 12 * scale:
+        draw.text(
+            (meta_x - mx, legend_y + 5 * scale - mh / 2 - my),
+            meta_text,
+            fill=(*MUTED, 255),
+            font=badge_font,
+        )
 
     output = canvas.convert("RGB").resize(
         (width, height),

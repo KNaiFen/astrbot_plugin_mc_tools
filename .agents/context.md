@@ -30,7 +30,7 @@
 - `script/rcon_config.py`：解析每服务器一项的 RCON 表单卡，为每个服务器 ID 保存独立主机、端口和密码，并迁移旧按群 JSON。
 - `script/rcon_executor.py`：一次性异步 RCON 连接、分片响应、同目标串行、全局并发与结构化不确定结果。
 - `script/server_match.py`：ID、完整名称、忽略大小写的唯一名称片段匹配和候选提示。
-- `script/trend_chart.py`：暗黑卡片视觉、KPI 摘要、自然时间刻度、Y 轴软地板、全跨度统一紧凑圆角胶囊柱（目标 `48~90` 根、严格 24 小时整除/倍数连续分桶）与 `>48h` 长草服精准脉冲胶囊、底部状态条故障呈现、四级中性交替背景带（`2~8d` 跨日 / `8d~8w` 跨周 / `8w~1y` 跨月 / `>1y` 跨年）和 `FASTOCTREE` 紧凑 128 色 PNG。
+- `script/trend_chart.py`：暗黑卡片视觉、动态单位 KPI 摘要（`分钟/小时/天`）、自然时间刻度、Y 轴软地板、全跨度统一紧凑圆角胶囊柱（目标 `48~90` 根、严格 24 小时整除/倍数连续分桶）、密疏混合图局部稀疏/长草段动态标注与单柱时长角标、`>48h` 长草服精准脉冲胶囊、底部状态条故障呈现、四级中性交替背景带（`2~8d` 跨日 / `8d~8w` 跨周 / `8w~1y` 跨月 / `>1y` 跨年）和 `FASTOCTREE` 紧凑 128 色 PNG。
 - `script/get_server_info.py`：轻量 `mcstatus` 与单服查询时按需获取的 CSU 玩家列表。
 - `script/server_address.py`：服务器地址规范化、端口校验和最终非公网端点阻断。
 - `resource/NotoSansCJKsc-Regular.subset.otf`：OFL-1.1 的约 3.2 MiB 常用中文字体子集；许可证和来源见 `resource/README.md`。
