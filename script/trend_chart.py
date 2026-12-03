@@ -34,6 +34,8 @@ DAY_SECONDS = 24 * 60 * 60
 TWO_DAYS_SECONDS = 2 * DAY_SECONDS
 DAY_DIVIDER_MIN_DURATION_SECONDS = 2 * DAY_SECONDS
 DAY_DIVIDER_MAX_DURATION_SECONDS = 8 * DAY_SECONDS
+WEEK_DIVIDER_MAX_DURATION_SECONDS = 8 * 7 * DAY_SECONDS
+MONTH_DIVIDER_MAX_DURATION_SECONDS = 365 * DAY_SECONDS
 MAX_SPARSE_BADGES = 6
 MAX_SHORT_SPARSE_BADGES = 4
 
@@ -186,6 +188,60 @@ def build_day_divider_timestamps(
         if timestamp > start_time:
             dividers.append(timestamp)
         candidate_date += timedelta(days=1)
+    return dividers
+
+
+def build_time_band_dividers(
+    start_time: int | float,
+    end_time: int | float,
+) -> list[int]:
+    """按北京时间生成四级中性背景交替带分界点（严格排除窗口首尾）：
+
+    - 2 天～8 天（含两端）：跨日带（每日 00:00）
+    - 8 天～8 周（<=56 天）：跨周带（每周一 00:00）
+    - 8 周～1 年（<=365 天）：跨月带（每月 1 日 00:00）
+    - 1 年以上（>365 天）：跨年带（每年 1 月 1 日 00:00）
+    """
+    duration_seconds = float(end_time) - float(start_time)
+    if duration_seconds < DAY_DIVIDER_MIN_DURATION_SECONDS:
+        return []
+    if duration_seconds <= DAY_DIVIDER_MAX_DURATION_SECONDS:
+        return build_day_divider_timestamps(start_time, end_time)
+
+    start_dt = datetime.fromtimestamp(start_time, SHANGHAI_TZ)
+    dividers: list[int] = []
+    if duration_seconds <= WEEK_DIVIDER_MAX_DURATION_SECONDS:
+        candidate_date = start_dt.date() - timedelta(days=start_dt.weekday())
+        while True:
+            boundary = datetime.combine(
+                candidate_date,
+                datetime_time.min,
+                SHANGHAI_TZ,
+            )
+            timestamp = int(boundary.timestamp())
+            if timestamp >= end_time:
+                break
+            if timestamp > start_time:
+                dividers.append(timestamp)
+            candidate_date += timedelta(days=7)
+    elif duration_seconds <= MONTH_DIVIDER_MAX_DURATION_SECONDS:
+        current = datetime(start_dt.year, start_dt.month, 1, tzinfo=SHANGHAI_TZ)
+        while True:
+            timestamp = int(current.timestamp())
+            if timestamp >= end_time:
+                break
+            if timestamp > start_time:
+                dividers.append(timestamp)
+            current = _next_month_start(current)
+    else:
+        year = start_dt.year
+        while True:
+            timestamp = int(datetime(year, 1, 1, tzinfo=SHANGHAI_TZ).timestamp())
+            if timestamp >= end_time:
+                break
+            if timestamp > start_time:
+                dividers.append(timestamp)
+            year += 1
     return dividers
 
 
@@ -1208,10 +1264,10 @@ def generate_trend_chart_image(
         clamped = min(float(y_maximum), max(0.0, float(count)))
         return bottom - plot_height * clamped / max(1, y_maximum)
 
-    # 1) 2~8 天跨度：单双日柔和同色系交替带 + 中性零点竖线（不与故障红色冲突）
-    day_dividers = build_day_divider_timestamps(start_time, end_time)
-    if day_dividers:
-        boundaries = [int(start_time), *day_dividers, int(end_time)]
+    # 1) 四级中性交替背景带 + 零点竖线（2~8d 跨日、8d~8w 跨周、8w~1y 跨月、>1y 跨年）
+    band_dividers = build_time_band_dividers(start_time, end_time)
+    if band_dividers:
+        boundaries = [int(start_time), *band_dividers, int(end_time)]
         for band_index, (band_start, band_end) in enumerate(
             zip(boundaries, boundaries[1:])
         ):
@@ -1219,7 +1275,7 @@ def generate_trend_chart_image(
                 x0, x1 = x_at(band_start), x_at(band_end)
                 if x1 > x0:
                     draw.rectangle((x0, top, x1, bottom), fill=(*DAY_BAND_BG, 255))
-        for timestamp in day_dividers:
+        for timestamp in band_dividers:
             x = x_at(timestamp)
             draw.line((x, top, x, bottom), fill=(*DAY_DIVIDER, 255), width=scale)
 

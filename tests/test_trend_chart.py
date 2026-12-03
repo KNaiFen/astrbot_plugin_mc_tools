@@ -27,6 +27,7 @@ from script.trend_chart import (
     build_day_divider_timestamps,
     build_natural_time_ticks,
     build_target_timestamps,
+    build_time_band_dividers,
     calculate_capsule_bar_interval,
     calculate_query_interval,
     filter_points_in_gaps,
@@ -113,6 +114,74 @@ class TrendChartTests(unittest.TestCase):
         self.assertEqual(
             build_day_divider_timestamps(start, end),
             [int(datetime(2026, 2, 2, 0, tzinfo=SHANGHAI).timestamp())],
+        )
+
+    def test_time_band_dividers_cover_day_week_month_and_year_tiers(self):
+        # < 2 天无背景带
+        start = int(datetime(2026, 12, 1, 12, tzinfo=SHANGHAI).timestamp())
+        self.assertEqual(build_time_band_dividers(start, start + 24 * 3600), [])
+
+        # 2d~8d：跨日带（每日 00:00）
+        day_divs = build_time_band_dividers(start, start + 7 * 24 * 3600)
+        self.assertEqual(
+            day_divs,
+            build_day_divider_timestamps(start, start + 7 * 24 * 3600),
+        )
+
+        # >8d~8w(56d)：跨周带（每周一 00:00，严格排除窗口首尾）
+        monday_start = int(datetime(2026, 11, 2, 0, tzinfo=SHANGHAI).timestamp())
+        week_divs_14d = build_time_band_dividers(
+            monday_start, monday_start + 14 * 24 * 3600
+        )
+        self.assertEqual(
+            [datetime.fromtimestamp(ts, SHANGHAI) for ts in week_divs_14d],
+            [datetime(2026, 11, 9, 0, tzinfo=SHANGHAI)],
+        )
+        end_30d = int(datetime(2026, 12, 3, 12, tzinfo=SHANGHAI).timestamp())
+        week_divs_56d = build_time_band_dividers(
+            end_30d - 56 * 24 * 3600, end_30d
+        )
+        self.assertEqual(len(week_divs_56d), 8)
+        self.assertTrue(
+            all(
+                datetime.fromtimestamp(ts, SHANGHAI).weekday() == 0
+                and datetime.fromtimestamp(ts, SHANGHAI).hour == 0
+                for ts in week_divs_56d
+            )
+        )
+
+        # >8w(56d)~1y(365d)：跨月带（每月 1 日 00:00）
+        month_divs_60d = build_time_band_dividers(
+            end_30d - 60 * 24 * 3600, end_30d
+        )
+        self.assertEqual(
+            [datetime.fromtimestamp(ts, SHANGHAI) for ts in month_divs_60d],
+            [
+                datetime(2026, 11, 1, 0, tzinfo=SHANGHAI),
+                datetime(2026, 12, 1, 0, tzinfo=SHANGHAI),
+            ],
+        )
+        month_divs_365d = build_time_band_dividers(
+            end_30d - 365 * 24 * 3600, end_30d
+        )
+        self.assertEqual(len(month_divs_365d), 12)
+        self.assertTrue(
+            all(
+                datetime.fromtimestamp(ts, SHANGHAI).day == 1
+                for ts in month_divs_365d
+            )
+        )
+
+        # >1y(365d)：跨年带（每年 1 月 1 日 00:00）
+        year_divs_2y = build_time_band_dividers(
+            end_30d - 730 * 24 * 3600, end_30d
+        )
+        self.assertEqual(
+            [datetime.fromtimestamp(ts, SHANGHAI) for ts in year_divs_2y],
+            [
+                datetime(2025, 1, 1, 0, tzinfo=SHANGHAI),
+                datetime(2026, 1, 1, 0, tzinfo=SHANGHAI),
+            ],
         )
 
     def test_query_interval_uses_plot_width_and_nice_steps(self):
@@ -800,9 +869,22 @@ class TrendChartTests(unittest.TestCase):
         capsule_30d_img = Image.open(io.BytesIO(base64.b64decode(capsule_30d_b64))).convert("RGB")
         self.assertEqual(capsule_30d_img.size, (1000, 520))
         self.assertLess(len(capsule_30d_b64.encode("ascii")), 64 * 1024)
-        # 确认卡片背景量化后保持纯净深海石墨色，不偏紫
+        # 确认卡片背景量化后保持纯净深海石墨色，不偏紫（采样标题下方非绘图区卡片底色）
         self.assertTrue(
-            near_color(capsule_30d_img.getpixel((500, 125)), CARD_BG, tolerance=8)
+            near_color(capsule_30d_img.getpixel((500, 96)), CARD_BG, tolerance=8)
+        )
+        # 确认 30 天图渲染了跨周交替背景带与周一中性竖线
+        week_divs = build_time_band_dividers(start_30d, end)
+        self.assertGreaterEqual(len(week_divs), 4)
+        first_div_x = round(
+            PLOT_LEFT_PIXELS + 890 * (week_divs[0] - start_30d) / (end - start_30d)
+        )
+        self.assertTrue(
+            near_color(
+                capsule_30d_img.getpixel((first_div_x + 25, 125)),
+                DAY_BAND_BG,
+                tolerance=12,
+            )
         )
         avg_30d_pixels = sum(
             near_color(capsule_30d_img.getpixel((x, y)), AVG_COLOR, tolerance=40)
