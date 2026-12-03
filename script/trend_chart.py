@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import io
 import math
+import re
 from dataclasses import dataclass
 from datetime import datetime, time as datetime_time, timedelta
 from pathlib import Path
@@ -18,10 +20,21 @@ AXIS_CANDIDATE_COUNT = 21
 SHORT_RANGE_SECONDS = 7 * 24 * 60 * 60
 RENDER_SCALE = 2
 OUTPUT_PALETTE_COLORS = 128
-DEFAULT_CHART_WIDTH = 1000
-DEFAULT_CHART_HEIGHT = 520
-PLOT_LEFT_PIXELS = 70
-PLOT_RIGHT_PADDING_PIXELS = 40
+DEFAULT_CHART_WIDTH = 1500
+DEFAULT_CHART_HEIGHT = 780
+LOGICAL_BASE_WIDTH = 1000.0
+LOGICAL_BASE_HEIGHT = 520.0
+PLOT_LEFT_LOGICAL = 56
+PLOT_RIGHT_LOGICAL = 28
+PLOT_TOP_LOGICAL = 110
+PLOT_BOTTOM_PADDING_LOGICAL = 86
+PLOT_LEFT_PIXELS = int(round(PLOT_LEFT_LOGICAL * DEFAULT_CHART_WIDTH / LOGICAL_BASE_WIDTH))
+PLOT_RIGHT_PADDING_PIXELS = int(
+    round(PLOT_RIGHT_LOGICAL * DEFAULT_CHART_WIDTH / LOGICAL_BASE_WIDTH)
+)
+PLOT_BOTTOM_PADDING_PIXELS = int(
+    round(PLOT_BOTTOM_PADDING_LOGICAL * DEFAULT_CHART_HEIGHT / LOGICAL_BASE_HEIGHT)
+)
 POINT_VISIBILITY_SPACING = 8
 CAPSULE_MIN_TARGET_BARS = 48
 CAPSULE_MAX_TARGET_BARS = 90
@@ -30,6 +43,10 @@ SOFT_Y_FLOOR = 4
 STATUS_STRIP_HEIGHT = 5
 STATUS_STRIP_GAP = 10
 MIN_QUERY_INTERVAL_SECONDS = 60
+_SUPPORTS_ROUNDED_CORNERS = (
+    "corners" in inspect.signature(ImageDraw.ImageDraw.rounded_rectangle).parameters
+)
+_TITLE_ID_PREFIX_RE = re.compile(r"^(\[\d+\])(.+)$")
 DAY_SECONDS = 24 * 60 * 60
 TWO_DAYS_SECONDS = 2 * DAY_SECONDS
 DAY_DIVIDER_MIN_DURATION_SECONDS = 2 * DAY_SECONDS
@@ -92,28 +109,31 @@ BUNDLED_FONT_PATH = (
     / "NotoSansCJKsc-Regular.subset.otf"
 )
 
-# 统一深海石墨暗色系（确保 64 色量化下纯净无偏色）
-CANVAS_BG = (13, 17, 23)
-CARD_BG = (19, 24, 33)
-CARD_BORDER = (38, 46, 61)
-KPI_BG = (26, 33, 46)
-KPI_BORDER = (42, 52, 70)
-DAY_BAND_BG = (25, 32, 44)
-DAY_DIVIDER = (46, 56, 74)
+# 统一深海石墨无框暗色系（确保 128 色 FASTOCTREE 量化下纯净无偏色）
+CANVAS_BG = (16, 21, 30)
+CARD_BG = CANVAS_BG
+CARD_BORDER = (32, 41, 56)
+HEADER_DIVIDER = (31, 40, 55)
+KPI_BG = (22, 29, 41)
+KPI_BORDER = (38, 48, 66)
+DAY_BAND_BG = (22, 29, 41)
+DAY_DIVIDER = (36, 46, 63)
 BACKGROUND = CANVAS_BG
 FOREGROUND = (241, 245, 249)
-MUTED = (139, 148, 168)
-GRID = (41, 49, 64)
-BASELINE = (62, 73, 94)
+ID_ACCENT = (125, 211, 252)
+MUTED = (138, 150, 171)
+GRID = (34, 43, 58)
+BASELINE = (58, 71, 93)
 PEAK_COLOR = (56, 189, 248)
 AVG_COLOR = (52, 211, 153)
+AVG_CAP_COLOR = (110, 231, 183)
 CURVE = PEAK_COLOR
 POINT = PEAK_COLOR
 UNREACHABLE = (248, 113, 113)
-STATUS_ONLINE = (38, 128, 102)
-STATUS_UNKNOWN = (38, 46, 61)
-BADGE_BG = (30, 41, 59)
-BADGE_TEXT = (224, 242, 254)
+STATUS_ONLINE = (36, 134, 105)
+STATUS_UNKNOWN = (34, 43, 58)
+BADGE_BG = (26, 36, 52)
+BADGE_TEXT = (226, 242, 255)
 
 
 @dataclass(frozen=True)
@@ -273,10 +293,20 @@ def build_time_band_dividers(
 
 
 def max_data_points_for_width(width: int = DEFAULT_CHART_WIDTH) -> int:
-    """Grafana 风格：用有效绘图区像素数作为查询点数上限。"""
+    """Grafana 风格：按逻辑绘图区像素宽度计算查询点数上限。
+
+    默认 1500x780 画布为 1.5x 高清输出（逻辑画布 1000x520），按逻辑宽度换算
+    可保证 7d=15m、30d=1h、365d=12h、3650d=7d 与分层存储严格整除对齐。
+    """
+    dpi_scale = DEFAULT_CHART_WIDTH / LOGICAL_BASE_WIDTH
+    logical_width = (
+        int(round(width / dpi_scale))
+        if int(width) >= DEFAULT_CHART_WIDTH
+        else int(width)
+    )
     return max(
         2,
-        int(width) - PLOT_LEFT_PIXELS - PLOT_RIGHT_PADDING_PIXELS,
+        logical_width - PLOT_LEFT_LOGICAL - PLOT_RIGHT_LOGICAL,
     )
 
 
@@ -999,6 +1029,61 @@ def _fit_text(
     return shortened + suffix if shortened else suffix
 
 
+def _draw_top_rounded_rect(
+    draw: ImageDraw.ImageDraw,
+    box: tuple[float, float, float, float],
+    *,
+    radius: float,
+    fill: tuple[int, int, int, int] | None = None,
+    outline: tuple[int, int, int, int] | None = None,
+    width: int = 1,
+) -> None:
+    """绘制顶部圆角、底部贴齐基线的柱形（兼容 Pillow 9.1~12.x）。"""
+    x0, y0, x1, y1 = box
+    box_w = x1 - x0
+    box_h = y1 - y0
+    if box_w <= 0 or box_h <= 0:
+        return
+    stroke_w = max(1, int(round(width)))
+    r = min(float(radius), (box_w - 1.0) / 2.0, box_h - 1.0)
+    if r < 1.0:
+        draw.rectangle(
+            (x0, y0, x1, y1),
+            fill=fill,
+            outline=outline,
+            width=stroke_w,
+        )
+        return
+    if _SUPPORTS_ROUNDED_CORNERS:
+        draw.rounded_rectangle(
+            (x0, y0, x1, y1),
+            radius=r,
+            fill=fill,
+            outline=outline,
+            width=stroke_w,
+            corners=(True, True, False, False),
+        )
+        return
+    steps = 6
+    points: list[tuple[float, float]] = [(x0, y1), (x0, y0 + r)]
+    for i in range(1, steps + 1):
+        angle = math.pi - (math.pi / 2.0) * (i / steps)
+        points.append((x0 + r + r * math.cos(angle), y0 + r - r * math.sin(angle)))
+    points.append((x1 - r, y0))
+    for i in range(1, steps + 1):
+        angle = (math.pi / 2.0) * (1.0 - i / steps)
+        points.append((x1 - r + r * math.cos(angle), y0 + r - r * math.sin(angle)))
+    points.append((x1, y1))
+    draw.polygon(points, fill=fill, outline=outline)
+
+
+def _split_title_id_prefix(text: str) -> tuple[str, str]:
+    match = _TITLE_ID_PREFIX_RE.match(text)
+    if match is None:
+        return "", text
+    return match.group(1), match.group(2)
+
+
 def _blend_rgb(
     foreground: tuple[int, int, int],
     background: tuple[int, int, int],
@@ -1122,9 +1207,10 @@ def _draw_cluster_badges(
     left: float,
     right: float,
     top: float,
-    scale: int,
+    scale: int | float,
     font: ImageFont.ImageFont,
 ) -> None:
+    stroke_w = max(1, int(round(scale)))
     prioritized = sorted(
         clusters,
         key=lambda item: (-item.peak_count, item.center_x),
@@ -1167,8 +1253,8 @@ def _draw_cluster_badges(
             (px, py, px + pw, py + ph),
             radius=6 * scale,
             fill=(*BADGE_BG, 238),
-            outline=(*PEAK_COLOR, 155),
-            width=scale,
+            outline=(*PEAK_COLOR, 135),
+            width=stroke_w,
         )
         draw.text(
             (px + 7 * scale - tx, py + 4 * scale - ty),
@@ -1188,7 +1274,7 @@ def detect_mixed_sparse_annotations(
     left: float,
     right: float,
     bar_w: float,
-    scale: int,
+    scale: int | float,
 ) -> list[MixedSparseAnnotation]:
     """在密疏混合胶囊柱图中识别两类稀疏区域并生成动态单位标注：
 
@@ -1337,9 +1423,10 @@ def _draw_mixed_sparse_annotations(
     left: float,
     right: float,
     top: float,
-    scale: int,
+    scale: int | float,
     font: ImageFont.ImageFont,
 ) -> None:
+    stroke_w = max(1, int(round(scale)))
     prioritized = sorted(
         annotations,
         key=lambda item: (-item.priority, item.center_x),
@@ -1402,23 +1489,23 @@ def _draw_mixed_sparse_annotations(
             draw.line(
                 (annot.span_x0, bracket_y, annot.span_x1, bracket_y),
                 fill=(*PEAK_COLOR, 95),
-                width=scale,
+                width=stroke_w,
             )
             draw.line(
                 (annot.span_x0, bracket_y, annot.span_x0, bracket_y + 4 * scale),
                 fill=(*PEAK_COLOR, 95),
-                width=scale,
+                width=stroke_w,
             )
             draw.line(
                 (annot.span_x1, bracket_y, annot.span_x1, bracket_y + 4 * scale),
                 fill=(*PEAK_COLOR, 95),
-                width=scale,
+                width=stroke_w,
             )
             mid_x = min(annot.span_x1, max(annot.span_x0, px + pw / 2.0))
             draw.line(
                 (mid_x, py + ph, mid_x, bracket_y),
                 fill=(*PEAK_COLOR, 95),
-                width=scale,
+                width=stroke_w,
             )
         else:
             peak_y = float(y_at(annot.anchor_count))
@@ -1426,15 +1513,15 @@ def _draw_mixed_sparse_annotations(
                 draw.line(
                     (annot.center_x, py + ph + scale, annot.center_x, peak_y - 3 * scale),
                     fill=(*PEAK_COLOR, 110),
-                    width=scale,
+                    width=stroke_w,
                 )
 
         draw.rounded_rectangle(
             (px, py, px + pw, py + ph),
             radius=6 * scale,
             fill=(*BADGE_BG, 238),
-            outline=(*PEAK_COLOR, 155),
-            width=scale,
+            outline=(*PEAK_COLOR, 135),
+            width=stroke_w,
         )
         draw.text(
             (px + 7 * scale - tx, py + 4 * scale - ty),
@@ -1493,26 +1580,26 @@ def generate_trend_chart_image(
     )
 
     scale = RENDER_SCALE
+    ui = min(width / LOGICAL_BASE_WIDTH, height / LOGICAL_BASE_HEIGHT)
+    unit = scale * ui
+    stroke_w = max(1, int(round(unit)))
+    hairline_w = max(1, int(round(scale * max(0.75, ui * 0.7))))
+
     canvas = Image.new("RGBA", (width * scale, height * scale), (*CANVAS_BG, 255))
     draw = ImageDraw.Draw(canvas)
 
-    card_pad = 16 * scale
-    draw.rounded_rectangle(
-        (card_pad, card_pad, (width - 16) * scale, (height - 16) * scale),
-        radius=14 * scale,
-        fill=(*CARD_BG, 255),
-        outline=(*CARD_BORDER, 255),
-        width=scale,
-    )
+    title_font = _load_font(max(12, int(round(24 * unit))))
+    subtitle_font = _load_font(max(10, int(round(12 * unit))))
+    kpi_label_font = _load_font(max(10, int(round(11.5 * unit))))
+    kpi_value_font = _load_font(max(10, int(round(13 * unit))))
+    axis_font = _load_font(max(10, int(round(11.5 * unit))))
+    legend_font = _load_font(max(10, int(round(10.5 * unit))))
+    badge_font = _load_font(max(10, int(round(10 * unit))))
 
-    title_font = _load_font(22 * scale)
-    subtitle_font = _load_font(12 * scale)
-    kpi_label_font = _load_font(11 * scale)
-    kpi_value_font = _load_font(16 * scale)
-    axis_font = _load_font(11 * scale)
-    badge_font = _load_font(10 * scale)
+    header_left = PLOT_RIGHT_LOGICAL * unit
+    right = width * scale - PLOT_RIGHT_LOGICAL * unit
 
-    # 右上角 KPI 卡片
+    # 右上角三行无框纯文字指标（左对齐标签 + 右对齐彩色数值，与绘图区右边齐平）
     total_gap_seconds = sum(ge - gs for gs, ge in explicit_gaps)
     avail_text, has_outage = _format_availability_pct(
         total_gap_seconds,
@@ -1531,46 +1618,49 @@ def generate_trend_chart_image(
             UNREACHABLE if has_outage else AVG_COLOR,
         ),
     ]
-    kpi_right = (width - 38) * scale
-    kpi_top = 32 * scale
-    kpi_bottom = 82 * scale
-    for label_text, value_text, value_color in reversed(kpis):
-        vw, _vh, _vx, _vy = _text_metrics(draw, value_text, kpi_value_font)
-        lw, _lh, _lx, _ly = _text_metrics(draw, label_text, kpi_label_font)
-        box_w = max(vw, lw) + 24 * scale
-        bx0 = kpi_right - box_w
-        bx1 = kpi_right
-        draw.rounded_rectangle(
-            (bx0, kpi_top, bx1, kpi_bottom),
-            radius=8 * scale,
-            fill=(*KPI_BG, 255),
-            outline=(*KPI_BORDER, 255),
-            width=scale,
-        )
+    kpi_label_metrics = [
+        _text_metrics(draw, label_text, kpi_label_font)
+        for label_text, _val, _col in kpis
+    ]
+    kpi_value_metrics = [
+        _text_metrics(draw, value_text, kpi_value_font)
+        for _lbl, value_text, _col in kpis
+    ]
+    max_label_w = max(item[0] for item in kpi_label_metrics)
+    max_value_w = max(item[0] for item in kpi_value_metrics)
+    kpi_col_gap = 18 * unit
+    kpi_block_w = max_label_w + kpi_col_gap + max_value_w
+    kpi_block_left = right - kpi_block_w
+    kpi_first_y = 22 * unit
+    kpi_row_step = 20 * unit
+    for row_index, ((label_text, value_text, value_color), lm, vm) in enumerate(
+        zip(kpis, kpi_label_metrics, kpi_value_metrics)
+    ):
+        row_cy = kpi_first_y + row_index * kpi_row_step + 8 * unit
+        _lw, lh, lx, ly = lm
+        vw, vh, vx, vy = vm
         draw.text(
-            (bx0 + 12 * scale, kpi_top + 6 * scale),
+            (kpi_block_left - lx, row_cy - lh / 2.0 - ly),
             label_text,
             fill=(*MUTED, 255),
             font=kpi_label_font,
         )
         draw.text(
-            (bx0 + 12 * scale, kpi_top + 23 * scale),
+            (right - vw - vx, row_cy - vh / 2.0 - vy),
             value_text,
             fill=(*value_color, 255),
             font=kpi_value_font,
         )
-        kpi_right = bx0 - 10 * scale
 
-    header_left = 40 * scale
-    header_max_width = max(160 * scale, kpi_right - header_left - 12 * scale)
+    # 左上角标题（细长主题色竖条贯穿主副标题 + [ID] 柔和强调 + 清晰主标题与时间副标题）
+    accent_bar_w = 3.5 * unit
+    accent_gap = 12 * unit
+    title_x = header_left + accent_bar_w + accent_gap
+    header_max_width = max(160 * unit, kpi_block_left - title_x - 20 * unit)
     clean_server_name = " ".join(str(server_name).splitlines())
     title_text = _fit_text(draw, clean_server_name, title_font, header_max_width)
-    draw.text(
-        (header_left, 32 * scale),
-        title_text,
-        fill=(*FOREGROUND, 255),
-        font=title_font,
-    )
+    _tw_full, _th_full, tx_full, ty_full = _text_metrics(draw, title_text, title_font)
+    title_top = 23 * unit
 
     start_text = datetime.fromtimestamp(start_time, SHANGHAI_TZ).strftime(
         "%Y-%m-%d %H:%M"
@@ -1585,19 +1675,62 @@ def generate_trend_chart_image(
         subtitle_font,
         header_max_width,
     )
+    _sw, sh, sx, sy = _text_metrics(draw, subtitle_text, subtitle_font)
+    subtitle_top = 60 * unit
+
+    draw.rounded_rectangle(
+        (
+            header_left,
+            title_top + 1 * unit,
+            header_left + accent_bar_w,
+            subtitle_top + sh + 1 * unit,
+        ),
+        radius=accent_bar_w / 2.0,
+        fill=(*PEAK_COLOR, 235),
+    )
+    id_prefix, name_body = _split_title_id_prefix(title_text)
+    if id_prefix:
+        prefix_w = _text_width(draw, id_prefix, title_font)
+        draw.text(
+            (title_x - tx_full, title_top - ty_full),
+            id_prefix,
+            fill=(*ID_ACCENT, 255),
+            font=title_font,
+        )
+        draw.text(
+            (title_x - tx_full + prefix_w + 3 * unit, title_top - ty_full),
+            name_body,
+            fill=(*FOREGROUND, 255),
+            font=title_font,
+        )
+    else:
+        draw.text(
+            (title_x - tx_full, title_top - ty_full),
+            title_text,
+            fill=(*FOREGROUND, 255),
+            font=title_font,
+        )
+
     draw.text(
-        (header_left, 65 * scale),
+        (title_x - sx, subtitle_top - sy),
         subtitle_text,
         fill=(*MUTED, 255),
         font=subtitle_font,
     )
 
+    # 顶部细分割线（分隔标题与数据区，无外框束缚）
+    divider_y = 92 * unit
+    draw.line(
+        (header_left, divider_y, right, divider_y),
+        fill=(*HEADER_DIVIDER, 255),
+        width=hairline_w,
+    )
+
     # 绘图区边界
     widest_tick = max(_text_width(draw, str(tick), axis_font) for tick in ticks)
-    left = max(PLOT_LEFT_PIXELS * scale, widest_tick + 32 * scale)
-    right = (width - PLOT_RIGHT_PADDING_PIXELS) * scale
-    top = 114 * scale
-    bottom = (height - 88) * scale
+    left = max(PLOT_LEFT_LOGICAL * unit, widest_tick + 34 * unit)
+    top = PLOT_TOP_LOGICAL * unit
+    bottom = height * scale - PLOT_BOTTOM_PADDING_LOGICAL * unit
     plot_width = right - left
     plot_height = bottom - top
 
@@ -1622,25 +1755,25 @@ def generate_trend_chart_image(
                     draw.rectangle((x0, top, x1, bottom), fill=(*DAY_BAND_BG, 255))
         for timestamp in band_dividers:
             x = x_at(timestamp)
-            draw.line((x, top, x, bottom), fill=(*DAY_DIVIDER, 255), width=scale)
+            draw.line((x, top, x, bottom), fill=(*DAY_DIVIDER, 255), width=hairline_w)
 
-    # 2) 水平虚线网格 + Y 轴刻度（无四面实线黑框）
+    # 2) 水平虚线网格 + Y 轴刻度
     for tick in ticks:
         y = y_at(tick)
         if tick == 0:
-            draw.line((left, y, right, y), fill=(*BASELINE, 255), width=scale)
+            draw.line((left, y, right, y), fill=(*BASELINE, 255), width=stroke_w)
         else:
             dash_x = left
             while dash_x < right:
                 draw.line(
-                    (dash_x, y, min(right, dash_x + 4 * scale), y),
+                    (dash_x, y, min(right, dash_x + 4 * unit), y),
                     fill=(*GRID, 255),
-                    width=scale,
+                    width=hairline_w,
                 )
-                dash_x += 9 * scale
+                dash_x += 9 * unit
         tw, th, _tx, ty = _text_metrics(draw, str(tick), axis_font)
         draw.text(
-            (left - 12 * scale - tw, y - th / 2 - ty),
+            (left - 12 * unit - tw, y - th / 2 - ty),
             str(tick),
             fill=(*MUTED, 255),
             font=axis_font,
@@ -1650,12 +1783,12 @@ def generate_trend_chart_image(
     overlay = Image.new("RGBA", (width * scale, height * scale), (0, 0, 0, 0))
     ov = ImageDraw.Draw(overlay)
 
-    # 故障淡红竖向背景带
+    # 故障淡红竖向背景带（柔和提示，避免把背景切成密集红竖条）
     for gap_start, gap_end in explicit_gaps:
         gx0 = x_at(gap_start)
-        gx1 = max(gx0 + 3 * scale, x_at(gap_end))
-        ov.rectangle((gx0, top, gx1, bottom), fill=(*UNREACHABLE, 28))
-        ov.line((gx0, top, gx0, bottom), fill=(*UNREACHABLE, 85), width=scale)
+        gx1 = max(gx0 + 2.5 * unit, x_at(gap_end))
+        ov.rectangle((gx0, top, gx1, bottom), fill=(*UNREACHABLE, 18))
+        ov.line((gx0, top, gx0, bottom), fill=(*UNREACHABLE, 42), width=hairline_w)
 
     runs = split_series_on_gaps(series, explicit_gaps=explicit_gaps)
 
@@ -1668,37 +1801,42 @@ def generate_trend_chart_image(
             bucket_px = x_at(point.timestamp + half_bucket_sec) - x_at(
                 point.timestamp - half_bucket_sec
             )
-            bar_w = max(6 * scale, min(14 * scale, bucket_px))
+            bar_w = max(6 * unit, min(14 * unit, bucket_px))
             bx0 = max(left, cx - bar_w / 2)
             bx1 = min(right, cx + bar_w / 2)
             y_peak = y_at(point.count)
-            ov.rounded_rectangle(
+            _draw_top_rounded_rect(
+                ov,
                 (bx0, y_peak, bx1, bottom),
-                radius=min(3 * scale, (bx1 - bx0) / 2),
-                fill=(*PEAK_COLOR, 70),
-                outline=(*PEAK_COLOR, 185),
-                width=scale,
+                radius=min(3 * unit, (bx1 - bx0) / 2),
+                fill=(*PEAK_COLOR, 64),
+                outline=(*PEAK_COLOR, 175),
+                width=hairline_w,
             )
             if point.stats_complete and point.avg_count is not None and point.avg_count > 0:
-                y_avg = min(bottom - 3 * scale, y_at(point.avg_count))
-                ov.rounded_rectangle(
-                    (bx0 + scale, y_avg, bx1 - scale, bottom),
-                    radius=min(2 * scale, max(1.0, (bx1 - bx0) / 2 - scale)),
-                    fill=(*AVG_COLOR, 225),
-                )
-            radius = 4 * scale
+                y_avg = min(bottom - 3 * unit, y_at(point.avg_count))
+                inner_x0 = bx0 + hairline_w
+                inner_x1 = bx1 - hairline_w
+                if inner_x1 > inner_x0:
+                    _draw_top_rounded_rect(
+                        ov,
+                        (inner_x0, y_avg, inner_x1, bottom),
+                        radius=min(2 * unit, max(1.0, (inner_x1 - inner_x0) / 2)),
+                        fill=(*AVG_COLOR, 220),
+                    )
+            radius = 4 * unit
             ov.ellipse(
                 (cx - radius, y_peak - radius, cx + radius, y_peak + radius),
                 fill=(*PEAK_COLOR, 255),
-                outline=(*CARD_BG, 255),
-                width=scale,
+                outline=(*CANVAS_BG, 255),
+                width=stroke_w,
             )
 
         # 活跃事件簇峰顶胶囊（最多 MAX_SPARSE_BADGES 个，按峰值优先防碰撞）
         clusters = _build_sparse_clusters(
             nonzero_points,
             x_at=x_at,
-            merge_distance=44 * scale,
+            merge_distance=44 * unit,
         )
         _draw_cluster_badges(
             ov,
@@ -1708,19 +1846,19 @@ def generate_trend_chart_image(
             left=left,
             right=right,
             top=top,
-            scale=scale,
+            scale=unit,
             font=badge_font,
         )
 
     else:
-        # capsule_bars：全跨度统一紧凑圆角均值柱 + 半透明峰值浮帽（零折线尖刺与梳子毛刺）
+        # capsule_bars：全跨度统一平底圆顶均值柱 + 半透明峰值浮帽（零折线尖刺与梳子毛刺）
         bar_interval = calculate_capsule_bar_interval(
             duration_seconds,
-            plot_width_pixels=plot_width / scale,
+            plot_width_pixels=plot_width / unit,
             min_interval_seconds=display_interval,
         )
         slot_px = plot_width * (bar_interval / duration_seconds)
-        bar_w = max(5 * scale, min(26 * scale, slot_px * 0.72))
+        bar_w = max(5 * unit, min(26 * unit, slot_px * 0.72))
         if bar_interval > display_interval and len(series) >= 2:
             all_bar_points = aggregate_history_max(
                 series,
@@ -1742,41 +1880,52 @@ def generate_trend_chart_image(
             )
             bx0 = max(left, raw_cx - bar_w / 2.0)
             bx1 = min(right, raw_cx + bar_w / 2.0)
-            if bx1 - bx0 < 2 * scale:
+            if bx1 - bx0 < 2 * unit:
                 if raw_cx <= left:
                     bx0 = left
-                    bx1 = min(right, left + 2 * scale)
+                    bx1 = min(right, left + 2 * unit)
                 elif raw_cx >= right:
                     bx1 = right
-                    bx0 = max(left, right - 2 * scale)
+                    bx0 = max(left, right - 2 * unit)
                 else:
-                    bx1 = min(right, bx0 + 2 * scale)
+                    bx1 = min(right, bx0 + 2 * unit)
             y_peak = y_at(point.count)
-            ov.rounded_rectangle(
+            bar_r = min(3.2 * unit, (bx1 - bx0) / 2.0)
+            _draw_top_rounded_rect(
+                ov,
                 (bx0, y_peak, bx1, bottom),
-                radius=min(3 * scale, (bx1 - bx0) / 2.0),
-                fill=(*PEAK_COLOR, 54),
-                outline=(*PEAK_COLOR, 125),
-                width=scale,
+                radius=bar_r,
+                fill=(*PEAK_COLOR, 48),
+                outline=(*PEAK_COLOR, 108),
+                width=hairline_w,
             )
-            ov.rounded_rectangle(
-                (bx0, y_peak, bx1, min(bottom, y_peak + 2.5 * scale)),
-                radius=min(1.5 * scale, (bx1 - bx0) / 2.0),
-                fill=(*PEAK_COLOR, 235),
+            _draw_top_rounded_rect(
+                ov,
+                (bx0, y_peak, bx1, min(bottom, y_peak + 2.5 * unit)),
+                radius=min(1.8 * unit, (bx1 - bx0) / 2.0),
+                fill=(*PEAK_COLOR, 242),
             )
             if (
                 point.stats_complete
                 and point.avg_count is not None
                 and point.avg_count > 0
             ):
-                y_avg = min(bottom - 3 * scale, y_at(point.avg_count))
-                inner_x0 = bx0 + scale
-                inner_x1 = bx1 - scale
+                y_avg = min(bottom - 3 * unit, y_at(point.avg_count))
+                inner_x0 = bx0 + hairline_w
+                inner_x1 = bx1 - hairline_w
                 if inner_x1 > inner_x0:
-                    ov.rounded_rectangle(
+                    avg_r = min(2.4 * unit, (inner_x1 - inner_x0) / 2.0)
+                    _draw_top_rounded_rect(
+                        ov,
                         (inner_x0, y_avg, inner_x1, bottom),
-                        radius=min(2.5 * scale, (inner_x1 - inner_x0) / 2.0),
-                        fill=(*AVG_COLOR, 218),
+                        radius=avg_r,
+                        fill=(*AVG_COLOR, 214),
+                    )
+                    _draw_top_rounded_rect(
+                        ov,
+                        (inner_x0, y_avg, inner_x1, min(bottom, y_avg + 1.6 * unit)),
+                        radius=min(1.4 * unit, (inner_x1 - inner_x0) / 2.0),
+                        fill=(*AVG_CAP_COLOR, 240),
                     )
 
         # 极稀疏场景（如长草服查 24h）或在密疏混合图中，给稀疏区域自动附带动态时长标注胶囊
@@ -1785,7 +1934,7 @@ def generate_trend_chart_image(
             short_clusters = _build_sparse_clusters(
                 nonzero_bar_points,
                 x_at=x_at,
-                merge_distance=max(bar_w * 2.5, 36 * scale),
+                merge_distance=max(bar_w * 2.5, 36 * unit),
             )
             if (
                 short_nonzero_ratio <= 0.12
@@ -1799,7 +1948,7 @@ def generate_trend_chart_image(
                     left=left,
                     right=right,
                     top=top,
-                    scale=scale,
+                    scale=unit,
                     font=badge_font,
                 )
             else:
@@ -1812,7 +1961,7 @@ def generate_trend_chart_image(
                     left=left,
                     right=right,
                     bar_w=bar_w,
-                    scale=scale,
+                    scale=unit,
                 )
                 if mixed_annotations:
                     _draw_mixed_sparse_annotations(
@@ -1826,14 +1975,14 @@ def generate_trend_chart_image(
                         left=left,
                         right=right,
                         top=top,
-                        scale=scale,
+                        scale=unit,
                         font=badge_font,
                     )
 
     # 4) 底部精致健康状态条（取代 -1 刻度：底灰无数据 -> 深绿正常在线 -> 珊瑚红故障）
-    strip_y0 = bottom + STATUS_STRIP_GAP * scale
-    strip_y1 = strip_y0 + STATUS_STRIP_HEIGHT * scale
-    strip_r = (STATUS_STRIP_HEIGHT / 2.0) * scale
+    strip_y0 = bottom + STATUS_STRIP_GAP * unit
+    strip_y1 = strip_y0 + STATUS_STRIP_HEIGHT * unit
+    strip_r = (STATUS_STRIP_HEIGHT / 2.0) * unit
     ov.rounded_rectangle(
         (left, strip_y0, right, strip_y1),
         radius=strip_r,
@@ -1845,7 +1994,7 @@ def generate_trend_chart_image(
         first_half = max(30, run[0].resolution_minutes * 30)
         last_half = max(30, run[-1].resolution_minutes * 30)
         sx0 = x_at(run[0].timestamp - first_half)
-        sx1 = max(sx0 + 2 * scale, x_at(run[-1].timestamp + last_half))
+        sx1 = max(sx0 + 2 * unit, x_at(run[-1].timestamp + last_half))
         ov.rounded_rectangle(
             (sx0, strip_y0, sx1, strip_y1),
             radius=strip_r,
@@ -1853,13 +2002,13 @@ def generate_trend_chart_image(
         )
     for gap_start, gap_end in explicit_gaps:
         gx0 = x_at(gap_start)
-        gx1 = max(gx0 + 4 * scale, x_at(gap_end))
+        gx1 = max(gx0 + 4 * unit, x_at(gap_end))
         gx1 = min(right, gx1)
-        gx0 = min(gx0, right - 4 * scale)
+        gx0 = min(gx0, right - 4 * unit)
         ov.rounded_rectangle(
             (gx0, strip_y0, gx1, strip_y1),
             radius=min(strip_r, (gx1 - gx0) / 2),
-            fill=(*UNREACHABLE, 245),
+            fill=(*UNREACHABLE, 248),
         )
 
     canvas = Image.alpha_composite(canvas, overlay)
@@ -1875,33 +2024,33 @@ def generate_trend_chart_image(
         font=axis_font,
         left_bound=left,
         right_bound=right,
-        min_gap=16 * scale,
+        min_gap=18 * unit,
     )
     for label in axis_labels:
         _tw, _th, tx, ty = _text_metrics(draw, label.text, axis_font)
         draw.text(
-            (label.left - tx, strip_y1 + 10 * scale - ty),
+            (label.left - tx, strip_y1 + 10 * unit - ty),
             label.text,
             fill=(*MUTED, 255),
             font=axis_font,
         )
 
-    # 6) 底部紧凑图例
-    legend_y = (height - 34) * scale
+    # 6) 底部紧凑图例 + 右下角单格时长说明
+    legend_y = height * scale - 28 * unit
     legend_x = left
     has_complete_stats = any(
         point.stats_complete and point.avg_count is not None
         for point in series
     )
     if chart_mode == "sparse_impulse":
-        legend_items = [("短时峰值脉冲", _blend_rgb(PEAK_COLOR, CARD_BG, 0.72))]
+        legend_items = [("短时峰值脉冲", _blend_rgb(PEAK_COLOR, CANVAS_BG, 0.72))]
         if has_complete_stats:
             legend_items.append(("桶内均值", AVG_COLOR))
     else:
         legend_items = [
             (
                 "峰值在线上限" if has_complete_stats else "区间峰值人数",
-                _blend_rgb(PEAK_COLOR, CARD_BG, 0.68),
+                _blend_rgb(PEAK_COLOR, CANVAS_BG, 0.68),
             )
         ]
         if has_complete_stats:
@@ -1912,37 +2061,38 @@ def generate_trend_chart_image(
 
     for legend_text, color in legend_items:
         draw.rounded_rectangle(
-            (legend_x, legend_y + 1 * scale, legend_x + 10 * scale, legend_y + 9 * scale),
-            radius=2 * scale,
+            (
+                legend_x,
+                legend_y + 2.5 * unit,
+                legend_x + 12 * unit,
+                legend_y + 8 * unit,
+            ),
+            radius=2.5 * unit,
             fill=(*color, 255),
         )
-        tw, th, tx, ty = _text_metrics(draw, legend_text, badge_font)
+        tw, th, tx, ty = _text_metrics(draw, legend_text, legend_font)
         draw.text(
-            (legend_x + 15 * scale - tx, legend_y + 5 * scale - th / 2 - ty),
+            (legend_x + 17 * unit - tx, legend_y + 5.2 * unit - th / 2 - ty),
             legend_text,
             fill=(*MUTED, 255),
-            font=badge_font,
+            font=legend_font,
         )
-        legend_x += tw + 30 * scale
+        legend_x += tw + 34 * unit
 
-    # 右下角写明单柱时长与背景周期说明（与左侧图例保留足够间距才绘制）
-    meta_parts: list[str] = []
-    if bar_interval is not None:
-        meta_parts.append(f"每柱 {format_interval(bar_interval)}")
-    else:
-        meta_parts.append(f"统计粒度 {format_interval(display_interval)}")
-    band_caption = time_band_label(duration_seconds)
-    if band_caption and band_dividers:
-        meta_parts.append(band_caption)
-    meta_text = " · ".join(meta_parts)
-    mw, mh, mx, my = _text_metrics(draw, meta_text, badge_font)
+    # 右下角仅写明单格/统计粒度时长（不额外写出跨日/周/月/年带文字）
+    meta_text = (
+        f"每格 {format_interval(bar_interval)}"
+        if bar_interval is not None
+        else f"统计粒度 {format_interval(display_interval)}"
+    )
+    mw, mh, mx, my = _text_metrics(draw, meta_text, legend_font)
     meta_x = right - mw
-    if meta_x >= legend_x + 12 * scale:
+    if meta_x >= legend_x + 12 * unit:
         draw.text(
-            (meta_x - mx, legend_y + 5 * scale - mh / 2 - my),
+            (meta_x - mx, legend_y + 5.2 * unit - mh / 2 - my),
             meta_text,
             fill=(*MUTED, 255),
-            font=badge_font,
+            font=legend_font,
         )
 
     output = canvas.convert("RGB").resize(
