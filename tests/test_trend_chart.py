@@ -131,48 +131,36 @@ class TrendChartTests(unittest.TestCase):
         )
 
     def test_capsule_bar_interval_selects_clean_units_across_all_ranges(self):
-        # 短中周期（<=14 天）：分钟/小时整除分桶
-        self.assertEqual(
-            calculate_capsule_bar_interval(7 * 3600, plot_width_pixels=890),
-            5 * 60,
-        )
-        self.assertEqual(
-            calculate_capsule_bar_interval(24 * 3600, plot_width_pixels=890),
-            20 * 60,
-        )
-        self.assertEqual(
-            calculate_capsule_bar_interval(48 * 3600, plot_width_pixels=890),
-            60 * 60,
-        )
-        self.assertEqual(
-            calculate_capsule_bar_interval(3 * 24 * 3600, plot_width_pixels=890),
-            60 * 60,
-        )
-        self.assertEqual(
-            calculate_capsule_bar_interval(7 * 24 * 3600, plot_width_pixels=890),
-            2 * 3600,
-        )
-        self.assertEqual(
-            calculate_capsule_bar_interval(14 * 24 * 3600, plot_width_pixels=890),
-            4 * 3600,
-        )
-        # 长周期（>14 天）：自然日/多日/按周分桶
-        self.assertEqual(
-            calculate_capsule_bar_interval(30 * 24 * 3600, plot_width_pixels=890),
-            24 * 3600,
-        )
-        self.assertEqual(
-            calculate_capsule_bar_interval(90 * 24 * 3600, plot_width_pixels=890),
-            2 * 24 * 3600,
-        )
-        self.assertEqual(
-            calculate_capsule_bar_interval(180 * 24 * 3600, plot_width_pixels=890),
-            3 * 24 * 3600,
-        )
-        self.assertEqual(
-            calculate_capsule_bar_interval(365 * 24 * 3600, plot_width_pixels=890),
-            7 * 24 * 3600,
-        )
+        # 统一 24 小时整除/倍数分桶（目标 48~90 根）
+        expected_intervals = [
+            (7 * 3600, 5 * 60),
+            (24 * 3600, 20 * 60),
+            (48 * 3600, 60 * 60),
+            (3 * 24 * 3600, 60 * 60),
+            (7 * 24 * 3600, 2 * 3600),
+            (10 * 24 * 3600, 3 * 3600),
+            (14 * 24 * 3600, 4 * 3600),
+            (15 * 24 * 3600, 4 * 3600),
+            (20 * 24 * 3600, 6 * 3600),
+            (30 * 24 * 3600, 8 * 3600),
+            (45 * 24 * 3600, 12 * 3600),
+            (60 * 24 * 3600, 24 * 3600),
+            (90 * 24 * 3600, 24 * 3600),
+            (180 * 24 * 3600, 2 * 24 * 3600),
+            (365 * 24 * 3600, 7 * 24 * 3600),
+        ]
+        for duration_seconds, expected in expected_intervals:
+            with self.subTest(duration_seconds=duration_seconds):
+                actual = calculate_capsule_bar_interval(
+                    duration_seconds, plot_width_pixels=890
+                )
+                self.assertEqual(actual, expected)
+                # 严格满足整除 24 小时或为 24 小时整数倍，且柱数 <= 90
+                day = 24 * 3600
+                self.assertTrue(
+                    (day % actual == 0) if actual < day else (actual % day == 0)
+                )
+                self.assertLessEqual(duration_seconds / actual, 90.0)
 
     def test_nice_y_ticks_applies_soft_floor_for_low_counts(self):
         for low in (0, 1, 2, 3, 4):
@@ -778,7 +766,7 @@ class TrendChartTests(unittest.TestCase):
         )
         self.assertGreater(avg_bar_pixels, 200)
 
-        # 30 天衰减活跃服（1d 按自然日紧凑胶囊柱 + 含 2 小时短时故障）
+        # 30 天衰减活跃服（8h 胶囊柱 + 含 2 小时短时故障）
         decay_history = []
         for hour in range(30 * 24):
             day = hour // 24
@@ -822,6 +810,37 @@ class TrendChartTests(unittest.TestCase):
             for x in range(PLOT_LEFT_PIXELS, capsule_30d_img.width - 40)
         )
         self.assertGreater(avg_30d_pixels, 200)
+
+        # 60 天边界非整日窗口（起点 20:00 UTC+8，首桶中点落在窗口外）：边缘胶囊按未裁剪中心投影，与次日柱保留干净空隙
+        start_edge = int(datetime(2026, 5, 21, 20, 0, tzinfo=SHANGHAI).timestamp())
+        end_edge = start_edge + 60 * 24 * 3600
+        edge_history = [
+            TrendSeriesPoint(
+                timestamp=start_edge + hour * 3600 + 1800,
+                count=6 if hour < 4 else 10,
+                resolution_minutes=60,
+                min_count=1,
+                avg_count=4.0,
+                active_minutes=60.0,
+                weight_minutes=60,
+                stats_complete=True,
+            )
+            for hour in range(60 * 24)
+        ]
+        edge_b64 = generate_trend_chart_image(
+            edge_history,
+            "[5]边缘对齐校验服",
+            start_time=start_edge,
+            end_time=end_edge,
+            range_label="60 天",
+        )
+        edge_img = Image.open(io.BytesIO(base64.b64decode(edge_b64))).convert("RGB")
+        self.assertEqual(edge_img.size, (1000, 520))
+        self.assertLess(len(edge_b64.encode("ascii")), 64 * 1024)
+        # 检查左边缘首柱与次日柱之间的槽位空隙为深色背景（不含胶囊蓝色填充；旧实现按边界钳位会直接覆盖此处并侵入次日柱）
+        gap_x = PLOT_LEFT_PIXELS + 3
+        gap_pixel = edge_img.getpixel((gap_x, 260))
+        self.assertLessEqual(gap_pixel[2], CARD_BG[2] + 5)
 
 
 if __name__ == "__main__":

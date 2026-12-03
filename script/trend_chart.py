@@ -23,24 +23,27 @@ DEFAULT_CHART_HEIGHT = 520
 PLOT_LEFT_PIXELS = 70
 PLOT_RIGHT_PADDING_PIXELS = 40
 POINT_VISIBILITY_SPACING = 8
-CAPSULE_SLOT_SPACING_PIXELS = 10.5
-LONG_CAPSULE_SLOT_SPACING_PIXELS = 13.5
+CAPSULE_MIN_TARGET_BARS = 48
+CAPSULE_MAX_TARGET_BARS = 90
+CAPSULE_SLOT_SPACING_PIXELS = 9.5
 SOFT_Y_FLOOR = 4
 STATUS_STRIP_HEIGHT = 5
 STATUS_STRIP_GAP = 10
 MIN_QUERY_INTERVAL_SECONDS = 60
 DAY_SECONDS = 24 * 60 * 60
 TWO_DAYS_SECONDS = 2 * DAY_SECONDS
-SHORT_MID_MAX_SECONDS = 14 * DAY_SECONDS
 DAY_DIVIDER_MIN_DURATION_SECONDS = 2 * DAY_SECONDS
 DAY_DIVIDER_MAX_DURATION_SECONDS = 8 * DAY_SECONDS
 MAX_SPARSE_BADGES = 6
 MAX_SHORT_SPARSE_BADGES = 4
 
-_SHORT_MID_CAPSULE_INTERVALS_SECONDS = (
+# 全跨度统一胶囊柱分桶：全部严格整除 24 小时（分钟档整除 60 分钟）或为 24 小时整数倍
+_CAPSULE_BAR_INTERVALS_SECONDS = (
     60,
     2 * 60,
+    3 * 60,
     5 * 60,
+    6 * 60,
     10 * 60,
     15 * 60,
     20 * 60,
@@ -50,12 +53,12 @@ _SHORT_MID_CAPSULE_INTERVALS_SECONDS = (
     3 * 60 * 60,
     4 * 60 * 60,
     6 * 60 * 60,
-)
-
-_LONG_CAPSULE_INTERVALS_SECONDS = (
+    8 * 60 * 60,
+    12 * 60 * 60,
     DAY_SECONDS,
     2 * DAY_SECONDS,
     3 * DAY_SECONDS,
+    4 * DAY_SECONDS,
     7 * DAY_SECONDS,
 )
 
@@ -225,43 +228,27 @@ def calculate_capsule_bar_interval(
     plot_width_pixels: float,
     min_interval_seconds: int = MIN_QUERY_INTERVAL_SECONDS,
 ) -> int:
-    """计算全跨度统一圆角胶囊柱的自然分桶宽度。
+    """计算全跨度统一圆角胶囊柱的 24 小时对齐分桶宽度（目标 48~90 根）。
 
-    - 短中周期（<=14 天）：按分钟/小时整除分桶（约 10.5px/格，7h=5m、24h=20m、48h=1h、7d=2h、14d=4h）。
-    - 长周期（>14 天）：按自然日/多日/按周分桶（约 13.5px/格，30d=1d、90d=2d、180d=3d、365d=7d），
-      彻底消除昼夜梳子波动与稀疏月锯齿毛刺。
+    采用单一连续候选序列（整除 60 分钟 / 整除 24 小时 / 24 小时整数倍），
+    默认 1000px 画布下取第一个使柱数 <= 90 的档位：
+    - 短中周期：7h=5m(84)、24h=20m(72)、48h=1h(48)、3d=1h(72)、7d=2h(84)、10d=3h(80)、14d=4h(84)
+    - 中长周期：15d=4h(90)、20d=6h(80)、30d=8h(90)、45d=12h(90)、60d=1d(60)、90d=1d(90)、180d=2d(90)、365d=7d(52)
     """
     duration = max(1, int(duration_seconds))
-    if duration > SHORT_MID_MAX_SECONDS:
-        target_bars = max(
-            24,
-            min(65, int(float(plot_width_pixels) / LONG_CAPSULE_SLOT_SPACING_PIXELS)),
-        )
-        raw = max(
-            float(DAY_SECONDS),
-            float(min_interval_seconds),
-            duration / target_bars,
-        )
-        for candidate in _LONG_CAPSULE_INTERVALS_SECONDS:
-            if candidate >= raw:
-                return candidate
-        largest = _LONG_CAPSULE_INTERVALS_SECONDS[-1]
-        return int(math.ceil(raw / largest) * largest)
-
     target_bars = max(
-        18,
-        min(84, int(float(plot_width_pixels) / CAPSULE_SLOT_SPACING_PIXELS)),
+        CAPSULE_MIN_TARGET_BARS,
+        min(
+            CAPSULE_MAX_TARGET_BARS,
+            int(float(plot_width_pixels) / CAPSULE_SLOT_SPACING_PIXELS),
+        ),
     )
-    raw = max(float(min_interval_seconds), duration / target_bars)
-    for candidate in _SHORT_MID_CAPSULE_INTERVALS_SECONDS:
+    raw = max(float(min_interval_seconds), duration / float(target_bars))
+    for candidate in _CAPSULE_BAR_INTERVALS_SECONDS:
         if candidate >= raw:
             return candidate
-    if raw <= _SHORT_MID_CAPSULE_INTERVALS_SECONDS[-1]:
-        return _SHORT_MID_CAPSULE_INTERVALS_SECONDS[-1]
-    return calculate_query_interval(
-        duration,
-        max_data_points=max(2, int(duration / max(1.0, raw))),
-    )
+    largest = _CAPSULE_BAR_INTERVALS_SECONDS[-1]
+    return int(math.ceil(raw / largest) * largest)
 
 
 def _unpack_history_item(item: Any) -> TrendSeriesPoint:
@@ -554,7 +541,7 @@ def select_chart_mode(
     """按时间范围与活跃稀疏度选择统一的胶囊视觉形态（无折线尖刺/梳子）。
 
     - ``sparse_impulse``：中长周期（>48h）且极稀疏“长草服”，按精确时刻绘脉冲胶囊 + 峰顶时长标签。
-    - ``capsule_bars``：全跨度常态活跃与短周期统一圆角胶囊柱（<=14 天分钟/小时分桶，>14 天按日/周分桶）；
+    - ``capsule_bars``：全跨度统一圆角胶囊柱（目标 48~90 根、严格 24 小时整除/倍数分桶）；
       若极稀疏则自动在孤立峰顶附带时长胶囊。
     """
     nonzero_points = [point for point in series if point.count > 0]
@@ -1347,11 +1334,21 @@ def generate_trend_chart_image(
             if point.count <= 0:
                 continue
             nonzero_bar_points.append(point)
-            cx = x_at(point.timestamp)
-            bx0 = max(left, cx - bar_w / 2.0)
-            bx1 = min(right, cx + bar_w / 2.0)
+            raw_cx = (
+                left
+                + plot_width * (float(point.timestamp) - start_time) / duration_seconds
+            )
+            bx0 = max(left, raw_cx - bar_w / 2.0)
+            bx1 = min(right, raw_cx + bar_w / 2.0)
             if bx1 - bx0 < 2 * scale:
-                bx1 = min(right, bx0 + 2 * scale)
+                if raw_cx <= left:
+                    bx0 = left
+                    bx1 = min(right, left + 2 * scale)
+                elif raw_cx >= right:
+                    bx1 = right
+                    bx0 = max(left, right - 2 * scale)
+                else:
+                    bx1 = min(right, bx0 + 2 * scale)
             y_peak = y_at(point.count)
             ov.rounded_rectangle(
                 (bx0, y_peak, bx1, bottom),
