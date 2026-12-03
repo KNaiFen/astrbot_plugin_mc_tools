@@ -24,13 +24,15 @@ PLOT_LEFT_PIXELS = 70
 PLOT_RIGHT_PADDING_PIXELS = 40
 POINT_VISIBILITY_SPACING = 8
 BAND_POINT_SPACING_PIXELS = 4.8
-CAPSULE_SLOT_SPACING_PIXELS = 11.0
+CAPSULE_SLOT_SPACING_PIXELS = 10.5
+DAILY_LINE_SPACING_PIXELS = 7.0
 SOFT_Y_FLOOR = 4
 STATUS_STRIP_HEIGHT = 5
 STATUS_STRIP_GAP = 10
 MIN_QUERY_INTERVAL_SECONDS = 60
 DAY_SECONDS = 24 * 60 * 60
 TWO_DAYS_SECONDS = 2 * DAY_SECONDS
+MID_RANGE_MAX_SECONDS = 10 * DAY_SECONDS
 DAY_DIVIDER_MIN_DURATION_SECONDS = 2 * DAY_SECONDS
 DAY_DIVIDER_MAX_DURATION_SECONDS = 8 * DAY_SECONDS
 MAX_SPARSE_BADGES = 6
@@ -45,6 +47,13 @@ _CAPSULE_INTERVALS_SECONDS = (
     20 * 60,
     30 * 60,
     60 * 60,
+)
+
+_DAILY_INTERVALS_SECONDS = (
+    DAY_SECONDS,
+    2 * DAY_SECONDS,
+    3 * DAY_SECONDS,
+    7 * DAY_SECONDS,
 )
 
 _NICE_INTERVALS_SECONDS = (
@@ -88,6 +97,7 @@ GRID = (41, 49, 64)
 BASELINE = (62, 73, 94)
 PEAK_COLOR = (56, 189, 248)
 AVG_COLOR = (52, 211, 153)
+MIN_COLOR = (251, 191, 36)
 CURVE = PEAK_COLOR
 POINT = PEAK_COLOR
 UNREACHABLE = (248, 113, 113)
@@ -231,7 +241,7 @@ def calculate_capsule_bar_interval(
     plot_width_pixels: float,
     min_interval_seconds: int = MIN_QUERY_INTERVAL_SECONDS,
 ) -> int:
-    """计算短周期圆角均值柱的整除小时桶宽（约每 11px 一格，24h=20m、7h=10m、48h=60m）。"""
+    """计算短周期圆角均值柱的整除小时桶宽（约每 10.5px 一格，7h=5m、24h=20m、48h=60m）。"""
     duration = max(1, int(duration_seconds))
     target_bars = max(18, min(84, int(float(plot_width_pixels) / CAPSULE_SLOT_SPACING_PIXELS)))
     raw = max(float(min_interval_seconds), duration / target_bars)
@@ -239,6 +249,23 @@ def calculate_capsule_bar_interval(
         if candidate >= raw:
             return candidate
     return _CAPSULE_INTERVALS_SECONDS[-1]
+
+
+def calculate_daily_line_interval(
+    duration_seconds: int,
+    *,
+    plot_width_pixels: float,
+    min_interval_seconds: int = DAY_SECONDS,
+) -> int:
+    """计算长周期（>10天）按自然日/多日聚合的桶宽（恒 >= 1 天，消除昼夜梳子效应）。"""
+    duration = max(1, int(duration_seconds))
+    target_points = max(24, int(float(plot_width_pixels) / DAILY_LINE_SPACING_PIXELS))
+    raw = max(float(DAY_SECONDS), float(min_interval_seconds), duration / target_points)
+    for candidate in _DAILY_INTERVALS_SECONDS:
+        if candidate >= raw:
+            return candidate
+    largest = _DAILY_INTERVALS_SECONDS[-1]
+    return int(math.ceil(raw / largest) * largest)
 
 
 def monotone_cubic_interpolate(
@@ -606,12 +633,13 @@ def select_chart_mode(
     *,
     display_interval: int,
 ) -> str:
-    """按时间范围与活跃稀疏度自适应选择三种无尖刺图表形态。
+    """按时间范围与活跃稀疏度自适应选择四种无梳子尖刺的图表形态。
 
-    - ``capsule_bars``：短周期（<=48h）或全 0，使用圆角均值柱 + 淡蓝峰值浮帽；
+    - ``capsule_bars``：短周期（<=48h）或全 0，使用紧凑圆角均值柱 + 淡蓝峰值浮帽；
       若短周期本身极稀疏，会额外在孤立峰顶附带时长胶囊。
-    - ``sparse_impulse``：长周期（>48h）且极稀疏“长草服”，使用脉冲柱 + 峰顶时长胶囊。
-    - ``range_band``：长周期（>48h）常态活跃，使用保形平滑峰值包络 + 均值主线（旧数据仅绘平滑峰值线）。
+    - ``sparse_impulse``：中长周期（>48h）且极稀疏“长草服”，使用脉冲柱 + 峰顶时长胶囊。
+    - ``range_band``：中周期（3d~10d）常态活跃，按小时呈现保形平滑峰值包络 + 均值主线。
+    - ``daily_tri_linear``：长周期（>10d）常态活跃，按自然日/多日呈现干脆直线折线（峰 Max / 均 Avg / 谷 Min）。
     """
     nonzero_points = [point for point in series if point.count > 0]
     if not nonzero_points:
@@ -656,7 +684,9 @@ def select_chart_mode(
     if within_sparse_ceiling and (is_sparse_by_buckets or is_sparse_by_active):
         return "sparse_impulse"
 
-    return "range_band"
+    if duration_seconds <= MID_RANGE_MAX_SECONDS:
+        return "range_band"
+    return "daily_tri_linear"
 
 
 def format_interval(interval_seconds: int) -> str:
@@ -1522,15 +1552,156 @@ def generate_trend_chart_image(
                         width=scale,
                     )
 
+    elif chart_mode == "daily_tri_linear":
+        # 长周期（>10天）按自然日/多日干脆折线三层包络（峰 Max / 均 Avg / 谷 Min，不平滑）
+        daily_interval = calculate_daily_line_interval(
+            duration_seconds,
+            plot_width_pixels=plot_width / scale,
+            min_interval_seconds=max(DAY_SECONDS, display_interval),
+        )
+        daily_series = aggregate_history_max(
+            series,
+            int(start_time),
+            int(end_time),
+            interval_seconds=daily_interval,
+        )
+        major_gaps = [
+            (gap_start, gap_end)
+            for gap_start, gap_end in explicit_gaps
+            if gap_end - gap_start >= daily_interval
+        ]
+        daily_runs = split_series_on_gaps(
+            daily_series,
+            explicit_gaps=major_gaps,
+        )
+        show_peak_dots = len(daily_series) <= 45
+
+        for daily_run in daily_runs:
+            if not daily_run:
+                continue
+            if len(daily_run) == 1:
+                point = daily_run[0]
+                cx = x_at(point.timestamp)
+                y_max = y_at(point.count)
+                y_low = y_at(
+                    point.min_count
+                    if point.stats_complete and point.min_count is not None
+                    else 0
+                )
+                if y_low > y_max:
+                    ov.line((cx, y_low, cx, y_max), fill=(*PEAK_COLOR, 180), width=2 * scale)
+                radius = 3.5 * scale
+                ov.ellipse(
+                    (cx - radius, y_max - radius, cx + radius, y_max + radius),
+                    fill=(*PEAK_COLOR, 240),
+                    outline=(*CARD_BG, 255),
+                    width=scale,
+                )
+                if point.stats_complete and point.avg_count is not None:
+                    cy_avg = y_at(point.avg_count)
+                    ov.ellipse(
+                        (cx - radius, cy_avg - radius, cx + radius, cy_avg + radius),
+                        fill=(*AVG_COLOR, 255),
+                        outline=(*CARD_BG, 255),
+                        width=scale,
+                    )
+                continue
+
+            # 按 stats_complete 分段，旧无统计历史段仅绘干脆峰值线，不伪造均值或谷值
+            complete_subruns: list[list[TrendSeriesPoint]] = []
+            incomplete_subruns: list[list[TrendSeriesPoint]] = []
+            for point in daily_run:
+                if (
+                    point.stats_complete
+                    and point.avg_count is not None
+                    and point.min_count is not None
+                ):
+                    if not complete_subruns:
+                        complete_subruns.append([point])
+                    else:
+                        complete_subruns[-1].append(point)
+                    if incomplete_subruns and incomplete_subruns[-1]:
+                        incomplete_subruns.append([])
+                else:
+                    if not incomplete_subruns:
+                        incomplete_subruns.append([point])
+                    else:
+                        incomplete_subruns[-1].append(point)
+                    if complete_subruns and complete_subruns[-1]:
+                        complete_subruns.append([])
+
+            for subrun in incomplete_subruns:
+                if len(subrun) >= 2:
+                    pts_pk = [(x_at(point.timestamp), y_at(point.count)) for point in subrun]
+                    ov.polygon(
+                        [(pts_pk[0][0], bottom)] + pts_pk + [(pts_pk[-1][0], bottom)],
+                        fill=(*PEAK_COLOR, 32),
+                    )
+                    ov.line(
+                        pts_pk,
+                        fill=(*PEAK_COLOR, 205),
+                        width=max(2, int(round(1.5 * scale))),
+                        joint="curve",
+                    )
+
+            for subrun in complete_subruns:
+                if not subrun:
+                    continue
+                if len(subrun) == 1:
+                    point = subrun[0]
+                    cx = x_at(point.timestamp)
+                    y_max = y_at(point.count)
+                    y_min = y_at(int(point.min_count or 0))
+                    if y_min > y_max:
+                        ov.line((cx, y_min, cx, y_max), fill=(*PEAK_COLOR, 180), width=2 * scale)
+                    continue
+                pts_max = [(x_at(point.timestamp), y_at(point.count)) for point in subrun]
+                pts_avg = [
+                    (x_at(point.timestamp), y_at(float(point.avg_count or 0.0)))
+                    for point in subrun
+                ]
+                pts_min = [
+                    (x_at(point.timestamp), y_at(int(point.min_count or 0)))
+                    for point in subrun
+                ]
+                ov.polygon(pts_max + list(reversed(pts_min)), fill=(*PEAK_COLOR, 36))
+                ov.line(
+                    pts_max,
+                    fill=(*PEAK_COLOR, 200),
+                    width=max(2, int(round(1.5 * scale))),
+                    joint="curve",
+                )
+                ov.polygon(pts_avg + list(reversed(pts_min)), fill=(*AVG_COLOR, 50))
+                ov.line(pts_avg, fill=(*AVG_COLOR, 255), width=2 * scale, joint="curve")
+                ov.line(
+                    pts_min,
+                    fill=(*MIN_COLOR, 230),
+                    width=max(2, int(round(1.5 * scale))),
+                    joint="curve",
+                )
+
+            if show_peak_dots:
+                dot_r = 2.6 * scale
+                for point in daily_run:
+                    if point.count > 0:
+                        px = x_at(point.timestamp)
+                        py = y_at(point.count)
+                        ov.ellipse(
+                            (px - dot_r, py - dot_r, px + dot_r, py + dot_r),
+                            fill=(*PEAK_COLOR, 240),
+                            outline=(*CARD_BG, 255),
+                            width=scale,
+                        )
+
     else:
-        # capsule_bars：短周期（<=48h）圆角均值柱 + 半透明峰值浮帽（零尖刺）
+        # capsule_bars：短周期（<=48h）紧凑圆角均值柱 + 半透明峰值浮帽（零尖刺）
         bar_interval = calculate_capsule_bar_interval(
             duration_seconds,
             plot_width_pixels=plot_width / scale,
             min_interval_seconds=display_interval,
         )
         slot_px = plot_width * (bar_interval / duration_seconds)
-        bar_w = max(5 * scale, min(16 * scale, slot_px * 0.68))
+        bar_w = max(5 * scale, min(20 * scale, slot_px * 0.72))
         all_bar_points: list[TrendSeriesPoint] = []
         nonzero_bar_points: list[TrendSeriesPoint] = []
         for run in runs:
@@ -1675,6 +1846,15 @@ def generate_trend_chart_image(
         legend_items = [("短时峰值脉冲", _blend_rgb(PEAK_COLOR, CARD_BG, 0.72))]
         if has_complete_stats:
             legend_items.append(("桶内均值", AVG_COLOR))
+    elif chart_mode == "daily_tri_linear":
+        if has_complete_stats:
+            legend_items = [
+                ("每日峰值 (Max)", _blend_rgb(PEAK_COLOR, CARD_BG, 0.78)),
+                ("每日均值 (Avg)", AVG_COLOR),
+                ("每日谷值 (Min)", MIN_COLOR),
+            ]
+        else:
+            legend_items = [("每日峰值 (Max)", _blend_rgb(PEAK_COLOR, CARD_BG, 0.78))]
     elif chart_mode == "range_band":
         legend_items = [
             (

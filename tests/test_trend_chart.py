@@ -14,6 +14,7 @@ from script.trend_chart import (
     BUNDLED_FONT_PATH,
     DAY_BAND_BG,
     DAY_DIVIDER,
+    MIN_COLOR,
     PEAK_COLOR,
     PLOT_LEFT_PIXELS,
     SOFT_Y_FLOOR,
@@ -28,6 +29,7 @@ from script.trend_chart import (
     build_target_timestamps,
     calculate_band_display_interval,
     calculate_capsule_bar_interval,
+    calculate_daily_line_interval,
     calculate_query_interval,
     filter_points_in_gaps,
     format_axis_timestamp,
@@ -148,7 +150,7 @@ class TrendChartTests(unittest.TestCase):
     def test_capsule_bar_interval_selects_clean_hour_divisors(self):
         self.assertEqual(
             calculate_capsule_bar_interval(7 * 3600, plot_width_pixels=890),
-            10 * 60,
+            5 * 60,
         )
         self.assertEqual(
             calculate_capsule_bar_interval(24 * 3600, plot_width_pixels=890),
@@ -157,6 +159,20 @@ class TrendChartTests(unittest.TestCase):
         self.assertEqual(
             calculate_capsule_bar_interval(48 * 3600, plot_width_pixels=890),
             60 * 60,
+        )
+
+    def test_daily_line_interval_uses_at_least_one_day_to_eliminate_diurnal_comb(self):
+        self.assertEqual(
+            calculate_daily_line_interval(14 * 24 * 3600, plot_width_pixels=890),
+            24 * 3600,
+        )
+        self.assertEqual(
+            calculate_daily_line_interval(30 * 24 * 3600, plot_width_pixels=890),
+            24 * 3600,
+        )
+        self.assertEqual(
+            calculate_daily_line_interval(365 * 24 * 3600, plot_width_pixels=890),
+            3 * 24 * 3600,
         )
 
     def test_monotone_cubic_interpolate_never_overshoots_extrema_or_flat_segments(self):
@@ -317,7 +333,7 @@ class TrendChartTests(unittest.TestCase):
             "range_band",
         )
 
-        # 365 天全年活跃大服（即便每桶只采样少量分钟，只要大量桶非零也绝不误入稀疏脉冲柱）
+        # 365 天全年活跃大服 -> 按日/多日干脆三线折线，绝不误入稀疏脉冲柱
         yearly_active = [
             TrendSeriesPoint(
                 timestamp=index * 12 * 3600,
@@ -335,7 +351,28 @@ class TrendChartTests(unittest.TestCase):
             select_chart_mode(
                 yearly_active, 365 * 24 * 3600, display_interval=12 * 3600
             ),
-            "range_band",
+            "daily_tri_linear",
+        )
+
+        # 30 天常态活跃 -> 按自然日干脆三线折线（消除 30 齿梳子）
+        active_30d = [
+            TrendSeriesPoint(
+                timestamp=index * 3600,
+                count=8 if index % 4 != 0 else 0,
+                resolution_minutes=60,
+                min_count=0,
+                avg_count=3.0 if index % 4 != 0 else 0.0,
+                active_minutes=30.0 if index % 4 != 0 else 0.0,
+                weight_minutes=60,
+                stats_complete=True,
+            )
+            for index in range(720)
+        ]
+        self.assertEqual(
+            select_chart_mode(
+                active_30d, 30 * 24 * 3600, display_interval=3600
+            ),
+            "daily_tri_linear",
         )
 
         # 7 天常态活跃但全是旧版无均值数据 -> 仍走平滑峰值曲线（不伪造均值）
@@ -757,6 +794,45 @@ class TrendChartTests(unittest.TestCase):
             for x in range(PLOT_LEFT_PIXELS, band_img.width - 40)
         )
         self.assertGreater(avg_line_pixels, 200)
+
+        # 30 天衰减活跃服（按日干脆折线：Max / Avg / Min 三线）
+        decay_history = []
+        for hour in range(30 * 24):
+            day = hour // 24
+            if day < 6:
+                pk, mn, av = 12, 3, 6.0
+            elif day < 20:
+                pk, mn, av = max(2, 10 - (day - 6) // 2), 0, 2.0
+            else:
+                pk, mn, av = (2, 0, 0.1) if day in (22, 27) else (0, 0, 0.0)
+            decay_history.append(
+                TrendSeriesPoint(
+                    timestamp=start_30d + hour * 3600 + 1800,
+                    count=pk,
+                    resolution_minutes=60,
+                    min_count=mn,
+                    avg_count=av,
+                    active_minutes=60.0 if pk > 0 else 0.0,
+                    weight_minutes=60,
+                    stats_complete=True,
+                )
+            )
+        tri_b64 = generate_trend_chart_image(
+            decay_history,
+            "[4]周目生存服",
+            start_time=start_30d,
+            end_time=end,
+            range_label="30 天",
+        )
+        tri_img = Image.open(io.BytesIO(base64.b64decode(tri_b64))).convert("RGB")
+        self.assertEqual(tri_img.size, (1000, 520))
+        self.assertLess(len(tri_b64.encode("ascii")), 64 * 1024)
+        min_line_pixels = sum(
+            near_color(tri_img.getpixel((x, y)), MIN_COLOR, tolerance=40)
+            for y in range(120, tri_img.height - 82)
+            for x in range(PLOT_LEFT_PIXELS, tri_img.width - 40)
+        )
+        self.assertGreater(min_line_pixels, 200)
 
 
 if __name__ == "__main__":
