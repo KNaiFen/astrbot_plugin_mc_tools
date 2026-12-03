@@ -25,8 +25,6 @@ PLOT_RIGHT_PADDING_PIXELS = 40
 POINT_VISIBILITY_SPACING = 8
 CAPSULE_SLOT_SPACING_PIXELS = 10.5
 LONG_CAPSULE_SLOT_SPACING_PIXELS = 13.5
-CAPSULE_MIN_GAP_PIXELS = 2.5
-CAPSULE_MAX_GAP_PIXELS = 3.5
 SOFT_Y_FLOOR = 4
 STATUS_STRIP_HEIGHT = 5
 STATUS_STRIP_GAP = 10
@@ -264,22 +262,6 @@ def calculate_capsule_bar_interval(
         duration,
         max_data_points=max(2, int(duration / max(1.0, raw))),
     )
-
-
-def calculate_capsule_bar_width(
-    slot_pixels: float,
-    *,
-    plot_width_pixels: float,
-    scale: int = 1,
-) -> float:
-    """按固定窄间距（2.5~3.5px）反推胶囊柱宽，确保柱少时也不拉开宽缝。"""
-    slot = max(1.0, float(slot_pixels))
-    gap = max(
-        CAPSULE_MIN_GAP_PIXELS * scale,
-        min(CAPSULE_MAX_GAP_PIXELS * scale, slot * 0.28),
-    )
-    max_bar = max(5.0 * scale, float(plot_width_pixels) * 0.25)
-    return max(4.0 * scale, min(max_bar, slot - gap))
 
 
 def _unpack_history_item(item: Any) -> TrendSeriesPoint:
@@ -1349,11 +1331,7 @@ def generate_trend_chart_image(
             min_interval_seconds=display_interval,
         )
         slot_px = plot_width * (bar_interval / duration_seconds)
-        bar_w = calculate_capsule_bar_width(
-            slot_px,
-            plot_width_pixels=plot_width,
-            scale=scale,
-        )
+        bar_w = max(5 * scale, min(26 * scale, slot_px * 0.72))
         if bar_interval > display_interval and len(series) >= 2:
             all_bar_points = aggregate_history_max(
                 series,
@@ -1377,7 +1355,7 @@ def generate_trend_chart_image(
             y_peak = y_at(point.count)
             ov.rounded_rectangle(
                 (bx0, y_peak, bx1, bottom),
-                radius=min(4 * scale, (bx1 - bx0) / 2.0),
+                radius=min(3 * scale, (bx1 - bx0) / 2.0),
                 fill=(*PEAK_COLOR, 54),
                 outline=(*PEAK_COLOR, 125),
                 width=scale,
@@ -1398,7 +1376,7 @@ def generate_trend_chart_image(
                 if inner_x1 > inner_x0:
                     ov.rounded_rectangle(
                         (inner_x0, y_avg, inner_x1, bottom),
-                        radius=min(3 * scale, (inner_x1 - inner_x0) / 2.0),
+                        radius=min(2.5 * scale, (inner_x1 - inner_x0) / 2.0),
                         fill=(*AVG_COLOR, 218),
                     )
 
