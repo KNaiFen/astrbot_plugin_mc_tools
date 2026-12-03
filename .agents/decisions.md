@@ -341,3 +341,9 @@
 - 决定：将 SQLite schema v6 多统计整除分层压缩、暗黑卡片全跨度 24 小时对齐胶囊趋势图、四级周期交替背景带、密疏混合动态单位稀疏标注、右下角单柱时长角标及跨电脑迁移规范统一发布为 `v2.11.0`。
 - 原因：本轮改动升级了 SQLite schema（v5 → v6 无损迁移）并全面重构了趋势图视觉与分析语义，同时完整保持命令契约、旧历史数据、RCON 及群共享配置向后兼容，符合向后兼容的功能版本升级。
 - 影响：`metadata.yaml`、README、CHANGELOG、项目概览、Grafana 策略、AGENTS.md 和长期上下文同步到 `v2.11.0`；全量测试增至 209 项，真实 AstrBot、NapCat 与 Minecraft 环境冒烟仍作为部署外部检查保留。
+
+## 2026-12-03：绑定正式 GitHub 仓库并采用 dev / main 双分支发布策略
+
+- 决定：目标 GitHub 公开仓库定为 `https://github.com/KNaiFen/astrbot_plugin_mc_tools` 并回填 `metadata.yaml` 的 `repo` 字段；本地原有完整开发分支改为 `dev`，新建独立纯净发布分支 `main` 仅包含插件运行代码（`main.py`、`script/`、`resource/`）、元数据与依赖（`metadata.yaml`、`_conf_schema.json`、`requirements.txt`）及面向用户文档（`README.md`、`CHANGELOG.md`、`LICENSE`、`.gitignore`、`.gitattributes`），排除 `docs/`、`AGENTS.md`、`.agents/`、`tests/`、`requirements-dev.txt` 与 `.github/`。
+- 原因：AstrBot 直接拉取默认分支 `main` 安装插件，保持 `main` 目录与历史纯净可减少无关开发文档干扰；完整研发文档、测试套件、CI 与 Agent 持久记忆统一沉淀在 `dev` 分支，兼顾维护体验与分发整洁度。
+- 影响：本决定取代 2026-07-19 “清空旧项目仓库地址” 中 `repo` 留空的过渡状态；后续每次在 `dev` 完成发版后，再将运行代码与用户文档同步生成 `main` 发布快照提交。
