@@ -17,12 +17,13 @@ SHANGHAI_OFFSET_SECONDS = 8 * 60 * 60
 AXIS_CANDIDATE_COUNT = 21
 SHORT_RANGE_SECONDS = 7 * 24 * 60 * 60
 RENDER_SCALE = 2
-OUTPUT_PALETTE_COLORS = 96
+OUTPUT_PALETTE_COLORS = 128
 DEFAULT_CHART_WIDTH = 1000
 DEFAULT_CHART_HEIGHT = 520
 PLOT_LEFT_PIXELS = 70
 PLOT_RIGHT_PADDING_PIXELS = 40
 POINT_VISIBILITY_SPACING = 8
+BAND_POINT_SPACING_PIXELS = 4.8
 SOFT_Y_FLOOR = 4
 STATUS_STRIP_HEIGHT = 5
 STATUS_STRIP_GAP = 10
@@ -43,10 +44,12 @@ _NICE_INTERVALS_SECONDS = (
     60 * 60,
     2 * 60 * 60,
     3 * 60 * 60,
+    4 * 60 * 60,
     6 * 60 * 60,
     12 * 60 * 60,
     24 * 60 * 60,
     2 * 24 * 60 * 60,
+    3 * 24 * 60 * 60,
     7 * 24 * 60 * 60,
     30 * 24 * 60 * 60,
     365 * 24 * 60 * 60,
@@ -189,6 +192,102 @@ def calculate_query_interval(
             return interval
     largest = _NICE_INTERVALS_SECONDS[-1]
     return int(math.ceil(raw_interval / largest) * largest)
+
+
+def calculate_band_display_interval(
+    duration_seconds: int,
+    *,
+    plot_width_pixels: float,
+    min_interval_seconds: int = MIN_QUERY_INTERVAL_SECONDS,
+) -> int:
+    """计算长周期峰值包络+均值图的视觉舒适桶宽（约每 4.8px 一桶）。"""
+    target_points = max(
+        24,
+        int(float(plot_width_pixels) / BAND_POINT_SPACING_PIXELS),
+    )
+    interval = calculate_query_interval(
+        duration_seconds,
+        max_data_points=target_points,
+    )
+    return max(int(min_interval_seconds), interval)
+
+
+def monotone_cubic_interpolate(
+    points: Sequence[tuple[float, float]],
+    *,
+    samples_per_segment: int = 6,
+    min_y: float | None = None,
+    max_y: float | None = None,
+) -> list[tuple[float, float]]:
+    """Fritsch-Carlson 单调保形三次插值，平滑曲线且严格无过冲。"""
+    count = len(points)
+    if count <= 2:
+        return list(points)
+
+    xs = [float(point[0]) for point in points]
+    ys = [float(point[1]) for point in points]
+    hs: list[float] = []
+    deltas: list[float] = []
+    for index in range(count - 1):
+        step_x = xs[index + 1] - xs[index]
+        hs.append(step_x)
+        deltas.append((ys[index + 1] - ys[index]) / step_x if step_x > 0 else 0.0)
+
+    tangents = [0.0] * count
+    tangents[0] = deltas[0]
+    tangents[-1] = deltas[-1]
+    for index in range(1, count - 1):
+        if deltas[index - 1] * deltas[index] <= 0.0:
+            tangents[index] = 0.0
+        else:
+            w1 = 2.0 * hs[index] + hs[index - 1]
+            w2 = hs[index] + 2.0 * hs[index - 1]
+            tangents[index] = (w1 + w2) / (
+                w1 / deltas[index - 1] + w2 / deltas[index]
+            )
+
+    for index in range(count - 1):
+        if deltas[index] == 0.0:
+            tangents[index] = 0.0
+            tangents[index + 1] = 0.0
+        else:
+            alpha = tangents[index] / deltas[index]
+            beta = tangents[index + 1] / deltas[index]
+            sq = alpha * alpha + beta * beta
+            if sq > 9.0:
+                tau = 3.0 / math.sqrt(sq)
+                tangents[index] = tau * alpha * deltas[index]
+                tangents[index + 1] = tau * beta * deltas[index]
+
+    sampled: list[tuple[float, float]] = [(xs[0], ys[0])]
+    steps = max(1, int(samples_per_segment))
+    for index in range(count - 1):
+        x0, x1 = xs[index], xs[index + 1]
+        y0, y1 = ys[index], ys[index + 1]
+        step_x = hs[index]
+        if step_x <= 0.0:
+            sampled.append((x1, y1))
+            continue
+        m0, m1 = tangents[index], tangents[index + 1]
+        seg_lo = min(y0, y1)
+        seg_hi = max(y0, y1)
+        for sub in range(1, steps + 1):
+            t = sub / steps
+            t2 = t * t
+            t3 = t2 * t
+            h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+            h10 = t3 - 2.0 * t2 + t
+            h01 = -2.0 * t3 + 3.0 * t2
+            h11 = t3 - t2
+            x = x0 + step_x * t
+            y = h00 * y0 + h10 * step_x * m0 + h01 * y1 + h11 * step_x * m1
+            y = max(seg_lo, min(seg_hi, y))
+            if min_y is not None:
+                y = max(min_y, y)
+            if max_y is not None:
+                y = min(max_y, y)
+            sampled.append((x, y))
+    return sampled
 
 
 def _unpack_history_item(item: Any) -> TrendSeriesPoint:
@@ -1227,10 +1326,32 @@ def generate_trend_chart_image(
             )
 
     elif chart_mode == "range_band":
+        band_interval = calculate_band_display_interval(
+            duration_seconds,
+            plot_width_pixels=plot_width / scale,
+            min_interval_seconds=display_interval,
+        )
         for run in runs:
-            if len(run) == 1:
-                point = run[0]
-                cx = x_at(point.timestamp)
+            run_min_ts = run[0].timestamp - max(30, run[0].resolution_minutes * 30)
+            run_max_ts = run[-1].timestamp + max(30, run[-1].resolution_minutes * 30)
+            if band_interval > display_interval and len(run) >= 2:
+                band_run = aggregate_history_max(
+                    run,
+                    int(start_time),
+                    int(end_time),
+                    interval_seconds=band_interval,
+                )
+            else:
+                band_run = list(run)
+            if not band_run:
+                continue
+
+            def clamped_x(timestamp: int, _lo: int = run_min_ts, _hi: int = run_max_ts) -> float:
+                return x_at(min(_hi, max(_lo, timestamp)))
+
+            if len(band_run) == 1:
+                point = band_run[0]
+                cx = clamped_x(point.timestamp)
                 y_max = y_at(point.count)
                 y_low = y_at(point.min_count if point.min_count is not None else 0)
                 if y_low > y_max:
@@ -1250,25 +1371,33 @@ def generate_trend_chart_image(
                 )
                 continue
 
-            peak_pts = [(x_at(point.timestamp), y_at(point.count)) for point in run]
-            low_pts = [
-                (
-                    x_at(point.timestamp),
-                    y_at(
-                        point.min_count
-                        if point.stats_complete and point.min_count is not None
-                        else 0
-                    ),
-                )
-                for point in reversed(run)
+            raw_peak_pts = [
+                (clamped_x(point.timestamp), y_at(point.count))
+                for point in band_run
             ]
-            ov.polygon(peak_pts + low_pts, fill=(*PEAK_COLOR, 34))
-            ov.line(peak_pts, fill=(*PEAK_COLOR, 145), width=scale, joint="curve")
+            smooth_peak_pts = monotone_cubic_interpolate(
+                raw_peak_pts,
+                samples_per_segment=6,
+                min_y=top,
+                max_y=bottom,
+            )
+            peak_poly = (
+                [(smooth_peak_pts[0][0], bottom)]
+                + smooth_peak_pts
+                + [(smooth_peak_pts[-1][0], bottom)]
+            )
+            ov.polygon(peak_poly, fill=(*PEAK_COLOR, 34))
+            ov.line(
+                smooth_peak_pts,
+                fill=(*PEAK_COLOR, 145),
+                width=scale,
+                joint="curve",
+            )
 
-            # 按 stats_complete 分段绘制真实均值主线；旧数据段用较清晰峰值线，不伪造均值
+            # 按 stats_complete 分段绘制保形平滑均值主线；旧数据段仅绘平滑峰值线，不伪造均值
             complete_subruns: list[list[TrendSeriesPoint]] = []
             incomplete_subruns: list[list[TrendSeriesPoint]] = []
-            for point in run:
+            for point in band_run:
                 if point.stats_complete and point.avg_count is not None:
                     if not complete_subruns:
                         complete_subruns.append([point])
@@ -1286,8 +1415,18 @@ def generate_trend_chart_image(
 
             for subrun in incomplete_subruns:
                 if len(subrun) >= 2:
+                    raw_sub = [
+                        (clamped_x(point.timestamp), y_at(point.count))
+                        for point in subrun
+                    ]
+                    smooth_sub = monotone_cubic_interpolate(
+                        raw_sub,
+                        samples_per_segment=6,
+                        min_y=top,
+                        max_y=bottom,
+                    )
                     ov.line(
-                        [(x_at(point.timestamp), y_at(point.count)) for point in subrun],
+                        smooth_sub,
                         fill=(*PEAK_COLOR, 205),
                         width=max(2, int(round(1.5 * scale))),
                         joint="curve",
@@ -1296,25 +1435,31 @@ def generate_trend_chart_image(
             for subrun in complete_subruns:
                 if not subrun:
                     continue
-                avg_pts = [
-                    (x_at(point.timestamp), y_at(float(point.avg_count or 0.0)))
+                raw_avg_pts = [
+                    (clamped_x(point.timestamp), y_at(float(point.avg_count or 0.0)))
                     for point in subrun
                 ]
-                if len(avg_pts) >= 2:
-                    avg_poly = (
-                        [(avg_pts[0][0], bottom)]
-                        + avg_pts
-                        + [(avg_pts[-1][0], bottom)]
+                if len(raw_avg_pts) >= 2:
+                    smooth_avg_pts = monotone_cubic_interpolate(
+                        raw_avg_pts,
+                        samples_per_segment=6,
+                        min_y=top,
+                        max_y=bottom,
                     )
-                    ov.polygon(avg_poly, fill=(*AVG_COLOR, 48))
+                    avg_poly = (
+                        [(smooth_avg_pts[0][0], bottom)]
+                        + smooth_avg_pts
+                        + [(smooth_avg_pts[-1][0], bottom)]
+                    )
+                    ov.polygon(avg_poly, fill=(*AVG_COLOR, 52))
                     ov.line(
-                        avg_pts,
+                        smooth_avg_pts,
                         fill=(*AVG_COLOR, 255),
                         width=2 * scale,
                         joint="curve",
                     )
                 else:
-                    cx, cy = avg_pts[0]
+                    cx, cy = raw_avg_pts[0]
                     radius = 3.5 * scale
                     ov.ellipse(
                         (cx - radius, cy - radius, cx + radius, cy + radius),

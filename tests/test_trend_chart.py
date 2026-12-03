@@ -26,11 +26,13 @@ from script.trend_chart import (
     build_day_divider_timestamps,
     build_natural_time_ticks,
     build_target_timestamps,
+    calculate_band_display_interval,
     calculate_query_interval,
     filter_points_in_gaps,
     format_axis_timestamp,
     generate_trend_chart_image,
     max_data_points_for_width,
+    monotone_cubic_interpolate,
     nice_y_ticks,
     normalize_gap_ranges,
     select_chart_mode,
@@ -127,6 +129,36 @@ class TrendChartTests(unittest.TestCase):
             // calculate_query_interval(24 * 3600),
             max_points,
         )
+
+    def test_band_display_interval_selects_comfortable_visual_buckets(self):
+        self.assertEqual(
+            calculate_band_display_interval(7 * 24 * 3600, plot_width_pixels=890),
+            60 * 60,
+        )
+        self.assertEqual(
+            calculate_band_display_interval(30 * 24 * 3600, plot_width_pixels=890),
+            4 * 60 * 60,
+        )
+        self.assertEqual(
+            calculate_band_display_interval(365 * 24 * 3600, plot_width_pixels=890),
+            2 * 24 * 3600,
+        )
+
+    def test_monotone_cubic_interpolate_never_overshoots_extrema_or_flat_segments(self):
+        points = [(0.0, 100.0), (10.0, 100.0), (20.0, 20.0), (30.0, 100.0), (40.0, 100.0)]
+        sampled = monotone_cubic_interpolate(
+            points,
+            samples_per_segment=8,
+            min_y=0.0,
+            max_y=100.0,
+        )
+
+        self.assertGreater(len(sampled), len(points))
+        self.assertTrue(all(20.0 <= y <= 100.0 for _x, y in sampled))
+        flat_first = [y for x, y in sampled if 0.0 <= x <= 10.0]
+        flat_last = [y for x, y in sampled if 30.0 <= x <= 40.0]
+        self.assertTrue(all(y == 100.0 for y in flat_first))
+        self.assertTrue(all(y == 100.0 for y in flat_last))
 
     def test_nice_y_ticks_applies_soft_floor_for_low_counts(self):
         for low in (0, 1, 2, 3, 4):
