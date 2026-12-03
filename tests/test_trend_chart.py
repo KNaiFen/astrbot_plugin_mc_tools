@@ -28,6 +28,7 @@ from script.trend_chart import (
     build_natural_time_ticks,
     build_target_timestamps,
     calculate_capsule_bar_interval,
+    calculate_capsule_bar_width,
     calculate_query_interval,
     filter_points_in_gaps,
     format_axis_timestamp,
@@ -172,6 +173,23 @@ class TrendChartTests(unittest.TestCase):
         self.assertEqual(
             calculate_capsule_bar_interval(365 * 24 * 3600, plot_width_pixels=890),
             7 * 24 * 3600,
+        )
+
+    def test_capsule_bar_width_keeps_consistent_narrow_gutter_when_bars_are_few(self):
+        # 无论柱密（84根）还是柱少（15/30/48/52根），相邻柱间距始终稳定在 2.5~3.5px
+        for slot_px in (10.6, 12.4, 17.1, 18.5, 29.7, 59.3):
+            bar_w = calculate_capsule_bar_width(
+                slot_px,
+                plot_width_pixels=890.0,
+                scale=1,
+            )
+            gutter = slot_px - bar_w
+            self.assertGreaterEqual(gutter, 2.5 - 1e-6)
+            self.assertLessEqual(gutter, 3.5 + 1e-6)
+        # 极端退化单桶仍受画布 25% 上限约束，不会铺满整屏
+        self.assertLessEqual(
+            calculate_capsule_bar_width(890.0, plot_width_pixels=890.0, scale=1),
+            890.0 * 0.25,
         )
 
     def test_nice_y_ticks_applies_soft_floor_for_low_counts(self):
