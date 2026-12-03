@@ -1,0 +1,104 @@
+{
+  "shared_group_sets": {
+    "type": "template_list",
+    "description": "群额外功能配置",
+    "hint": "为指定 Q 群配置子群绑定、服务器玩家进出通报等额外功能；配置仅在同一个平台适配器实例内生效。",
+    "default": [],
+    "templates": {
+      "main_group": {
+        "name": "Q 群额外功能",
+        "hint": "填写 Q 群号后按需启用下方功能；绑定子群和通报功能均可留空或关闭。",
+        "display_item": "main_group_id",
+        "hide_hint_in_list": true,
+        "items": {
+          "enabled": {
+            "type": "bool",
+            "description": "启用此群配置",
+            "default": true
+          },
+          "main_group_id": {
+            "type": "string",
+            "description": "Q 群号",
+            "hint": "填写负责管理服务器配置和额外功能的群号。",
+            "default": ""
+          },
+          "child_group_ids": {
+            "type": "list",
+            "description": "绑定子群",
+            "hint": "可选。绑定后，子群只读共享该 Q 群的服务器配置和趋势数据；一个子群只能绑定一个 Q 群。",
+            "default": []
+          },
+          "notify_player_changes_enabled": {
+            "type": "bool",
+            "description": "通报服务器进出消息",
+            "hint": "开启后，仅在服务器在线人数变化时额外查询玩家名单并向指定群通报。",
+            "default": false
+          },
+          "notification_group_ids": {
+            "type": "list",
+            "description": "通报群号",
+            "hint": "开启通报后必填，可填写多个；可以填写当前 Q 群号或已经列入绑定子群的群号。",
+            "default": []
+          },
+          "notification_server_ids": {
+            "type": "list",
+            "description": "通报服务器 ID",
+            "hint": "开启通报后必填，可填写多个正整数服务器 ID。不存在的 ID 会被跳过并写入日志。",
+            "default": []
+          }
+        }
+      }
+    }
+  },
+  "rcon_server_configs": {
+    "type": "template_list",
+    "description": "RCON 服务器配置",
+    "hint": "每张卡只配置一台 Minecraft 服务器，可为同一 Q 群新增多张卡。RCON 不加密，建议仅通过本机、局域网或 VPN 连接。",
+    "default": [],
+    "templates": {
+      "rcon_server": {
+        "name": "单台服务器 RCON",
+        "hint": "一张卡绑定一个服务器 ID。需要配置更多服务器时，请继续新增卡片；同一 Q 群可使用不同主机、端口和密码。",
+        "display_item": "server_id",
+        "hide_hint_in_list": true,
+        "items": {
+          "enabled": {
+            "type": "bool",
+            "description": "启用此服务器的 RCON",
+            "default": true
+          },
+          "group_id": {
+            "type": "string",
+            "description": "Q 群号",
+            "hint": "填写拥有此服务器配置的主群或独立群，不能填写绑定子群。",
+            "default": ""
+          },
+          "server_id": {
+            "type": "string",
+            "description": "Minecraft 服务器 ID",
+            "hint": "填写 /mclist 显示的正整数 ID；同一 Q 群内不能重复。",
+            "default": ""
+          },
+          "rcon_host": {
+            "type": "string",
+            "description": "RCON 主机",
+            "hint": "可留空以使用该服务器状态地址中的主机；可填写域名、IPv4 或 IPv6，端口请单独填写。",
+            "default": ""
+          },
+          "rcon_port": {
+            "type": "int",
+            "description": "RCON 端口",
+            "hint": "默认 25575，范围为 1 至 65535。",
+            "default": 25575
+          },
+          "rcon_password": {
+            "type": "string",
+            "description": "RCON 密码或环境变量",
+            "hint": "填写密码，或填写 env:环境变量名；直接填写会以明文保存到 AstrBot 配置中。",
+            "default": ""
+          }
+        }
+      }
+    }
+  }
+}

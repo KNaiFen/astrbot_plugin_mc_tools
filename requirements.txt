@@ -1,0 +1,6 @@
+mcstatus>=14.0.0,<15
+mctools>=1.4.1,<2
+aiohttp>=3.9.0,<4
+pillow>=9.1.0,<13
+aiosqlite>=0.21.0,<1
+tzdata>=2025.2
