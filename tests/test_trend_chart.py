@@ -12,11 +12,16 @@ from script.trend_chart import (
     AVG_COLOR,
     AXIS_CANDIDATE_COUNT,
     BUNDLED_FONT_PATH,
+    CANVAS_BG,
     CARD_BG,
     DAY_BAND_BG,
     DAY_DIVIDER,
+    DEFAULT_CHART_HEIGHT,
+    DEFAULT_CHART_WIDTH,
     PEAK_COLOR,
+    PLOT_BOTTOM_PADDING_PIXELS,
     PLOT_LEFT_PIXELS,
+    PLOT_RIGHT_PADDING_PIXELS,
     SOFT_Y_FLOOR,
     STATUS_ONLINE,
     STATUS_STRIP_GAP,
@@ -322,9 +327,10 @@ class TrendChartTests(unittest.TestCase):
         self.assertEqual(legacy_annots[0].text, "峰值 6人")
 
     def test_query_interval_uses_plot_width_and_nice_steps(self):
-        max_points = max_data_points_for_width(1000)
+        max_points = max_data_points_for_width(DEFAULT_CHART_WIDTH)
 
-        self.assertEqual(max_points, 890)
+        self.assertEqual(max_points, 916)
+        self.assertEqual(max_data_points_for_width(1000), 916)
         self.assertEqual(calculate_query_interval(24 * 3600), 2 * 60)
         self.assertEqual(calculate_query_interval(48 * 3600), 5 * 60)
         self.assertEqual(calculate_query_interval(7 * 24 * 3600), 15 * 60)
@@ -791,12 +797,17 @@ class TrendChartTests(unittest.TestCase):
         image.load()
 
         self.assertEqual(image.format, "PNG")
-        self.assertEqual(image.size, (1000, 520))
+        self.assertEqual(image.size, (DEFAULT_CHART_WIDTH, DEFAULT_CHART_HEIGHT))
+        self.assertEqual(image.size, (1500, 780))
         self.assertGreater(len(payload), 8_000)
         self.assertLess(len(encoded.encode("ascii")), 64 * 1024)
         self.assertEqual(image.mode, "P")
         self.assertIsNotNone(image.getbbox())
         self.assertGreater(len(image.getcolors(maxcolors=1_000_000)), 20)
+        # 确认全幅无外框：画布四角及旧外框位置均为统一纯底色
+        rgb = image.convert("RGB")
+        for corner in ((2, 2), (24, 24), (image.width - 3, 2), (image.width - 3, image.height - 3)):
+            self.assertTrue(near_color(rgb.getpixel(corner), CANVAS_BG, tolerance=6))
 
     def test_status_strip_separates_online_and_keeps_subpixel_gap_visible(self):
         start = int(datetime(2026, 7, 12, 12, tzinfo=SHANGHAI).timestamp())
@@ -821,14 +832,15 @@ class TrendChartTests(unittest.TestCase):
             ],
         )
         image = Image.open(io.BytesIO(base64.b64decode(encoded))).convert("RGB")
-        strip_y0 = image.height - 88 + STATUS_STRIP_GAP
-        strip_y1 = strip_y0 + STATUS_STRIP_HEIGHT
+        ui = image.height / 520.0
+        strip_y0 = image.height - PLOT_BOTTOM_PADDING_PIXELS + round(STATUS_STRIP_GAP * ui)
+        strip_y1 = strip_y0 + round(STATUS_STRIP_HEIGHT * ui)
 
         red_x_positions = sorted(
             {
                 x
                 for y in range(strip_y0, strip_y1 + 1)
-                for x in range(PLOT_LEFT_PIXELS, image.width - 40)
+                for x in range(PLOT_LEFT_PIXELS, image.width - PLOT_RIGHT_PADDING_PIXELS)
                 if is_unreachable_pixel(image.getpixel((x, y)))
             }
         )
@@ -837,12 +849,12 @@ class TrendChartTests(unittest.TestCase):
             for previous, following in zip(red_x_positions, red_x_positions[1:])
         ) + bool(red_x_positions)
         online_pixels = sum(
-            near_color(image.getpixel((x, strip_y0 + 2)), STATUS_ONLINE, tolerance=30)
-            for x in range(PLOT_LEFT_PIXELS, image.width - 40)
+            near_color(image.getpixel((x, strip_y0 + 3)), STATUS_ONLINE, tolerance=30)
+            for x in range(PLOT_LEFT_PIXELS, image.width - PLOT_RIGHT_PADDING_PIXELS)
         )
 
         self.assertGreaterEqual(red_groups, 2)
-        self.assertGreater(online_pixels, 400)
+        self.assertGreater(online_pixels, 600)
 
     def test_two_day_png_uses_neutral_day_bands_without_red_dividers(self):
         start = int(datetime(2026, 1, 30, 12, tzinfo=SHANGHAI).timestamp())
@@ -855,32 +867,33 @@ class TrendChartTests(unittest.TestCase):
             range_label="2 天",
         )
         image = Image.open(io.BytesIO(base64.b64decode(encoded))).convert("RGB")
+        plot_w = image.width - PLOT_LEFT_PIXELS - PLOT_RIGHT_PADDING_PIXELS
 
         # 确认 2 天图无故障时绘图区完全没有红色跨日线
         red_plot_pixels = sum(
             is_unreachable_pixel(image.getpixel((x, y)))
-            for y in range(114, image.height - 88)
-            for x in range(PLOT_LEFT_PIXELS, image.width - 40)
+            for y in range(165, image.height - PLOT_BOTTOM_PADDING_PIXELS)
+            for x in range(PLOT_LEFT_PIXELS, image.width - PLOT_RIGHT_PADDING_PIXELS)
         )
         self.assertEqual(red_plot_pixels, 0)
 
         # 确认零点处有中性竖线以及单双日交替背景色
         for timestamp in build_day_divider_timestamps(start, end):
             expected_x = round(
-                PLOT_LEFT_PIXELS + 890 * (timestamp - start) / (end - start)
+                PLOT_LEFT_PIXELS + plot_w * (timestamp - start) / (end - start)
             )
             divider_rows = {
                 y
-                for x in range(expected_x - 1, expected_x + 2)
-                for y in range(120, image.height - 95)
+                for x in range(expected_x - 2, expected_x + 3)
+                for y in range(175, image.height - PLOT_BOTTOM_PADDING_PIXELS - 10)
                 if near_color(image.getpixel((x, y)), DAY_DIVIDER, tolerance=18)
             }
-            self.assertGreater(len(divider_rows), 100)
+            self.assertGreater(len(divider_rows), 150)
 
         # 中间那一天应使用交替背景带色
-        mid_day_x = round(PLOT_LEFT_PIXELS + 890 * 0.5)
+        mid_day_x = round(PLOT_LEFT_PIXELS + plot_w * 0.5)
         self.assertTrue(
-            near_color(image.getpixel((mid_day_x, 220)), DAY_BAND_BG, tolerance=12)
+            near_color(image.getpixel((mid_day_x, 330)), DAY_BAND_BG, tolerance=12)
         )
 
     def test_open_unreachable_interval_renders_without_population_points(self):
@@ -897,13 +910,18 @@ class TrendChartTests(unittest.TestCase):
         )
         payload = base64.b64decode(encoded)
         image = Image.open(io.BytesIO(payload)).convert("RGB")
-        strip_y = image.height - 88 + STATUS_STRIP_GAP + 2
+        ui = image.height / 520.0
+        strip_y = (
+            image.height
+            - PLOT_BOTTOM_PADDING_PIXELS
+            + round((STATUS_STRIP_GAP + STATUS_STRIP_HEIGHT / 2.0) * ui)
+        )
         red_pixels = sum(
             is_unreachable_pixel(image.getpixel((x, strip_y)))
-            for x in range(PLOT_LEFT_PIXELS, image.width - 40)
+            for x in range(PLOT_LEFT_PIXELS, image.width - PLOT_RIGHT_PADDING_PIXELS)
         )
 
-        self.assertGreater(red_pixels, 400)
+        self.assertGreater(red_pixels, 600)
         self.assertLess(len(encoded.encode("ascii")), 64 * 1024)
 
     def test_sparse_and_capsule_modes_render_distinct_compact_pngs(self):
@@ -932,13 +950,13 @@ class TrendChartTests(unittest.TestCase):
             range_label="30 天",
         )
         sparse_img = Image.open(io.BytesIO(base64.b64decode(sparse_b64))).convert("RGB")
-        self.assertEqual(sparse_img.size, (1000, 520))
+        self.assertEqual(sparse_img.size, (1500, 780))
         self.assertLess(len(sparse_b64.encode("ascii")), 64 * 1024)
         # 确认 1 人脉冲柱未撑满上半屏（因为有 Y 轴软地板 4）
         upper_peak_pixels = sum(
             near_color(sparse_img.getpixel((x, y)), PEAK_COLOR, tolerance=45)
-            for y in range(120, 220)
-            for x in range(PLOT_LEFT_PIXELS, sparse_img.width - 40)
+            for y in range(180, 320)
+            for x in range(PLOT_LEFT_PIXELS, sparse_img.width - PLOT_RIGHT_PADDING_PIXELS)
         )
         self.assertEqual(upper_peak_pixels, 0)
 
@@ -965,14 +983,14 @@ class TrendChartTests(unittest.TestCase):
             range_label="7 天",
         )
         capsule_7d_img = Image.open(io.BytesIO(base64.b64decode(capsule_7d_b64))).convert("RGB")
-        self.assertEqual(capsule_7d_img.size, (1000, 520))
+        self.assertEqual(capsule_7d_img.size, (1500, 780))
         self.assertLess(len(capsule_7d_b64.encode("ascii")), 64 * 1024)
         avg_bar_pixels = sum(
             near_color(capsule_7d_img.getpixel((x, y)), AVG_COLOR, tolerance=40)
-            for y in range(120, capsule_7d_img.height - 95)
-            for x in range(PLOT_LEFT_PIXELS, capsule_7d_img.width - 40)
+            for y in range(180, capsule_7d_img.height - PLOT_BOTTOM_PADDING_PIXELS)
+            for x in range(PLOT_LEFT_PIXELS, capsule_7d_img.width - PLOT_RIGHT_PADDING_PIXELS)
         )
-        self.assertGreater(avg_bar_pixels, 200)
+        self.assertGreater(avg_bar_pixels, 400)
 
         # 30 天衰减活跃服（8h 胶囊柱 + 含 2 小时短时故障）
         decay_history = []
@@ -1006,39 +1024,49 @@ class TrendChartTests(unittest.TestCase):
             gap_ranges=[(gap_start, gap_start + 2 * 3600)],
         )
         capsule_30d_img = Image.open(io.BytesIO(base64.b64decode(capsule_30d_b64))).convert("RGB")
-        self.assertEqual(capsule_30d_img.size, (1000, 520))
+        self.assertEqual(capsule_30d_img.size, (1500, 780))
         self.assertLess(len(capsule_30d_b64.encode("ascii")), 64 * 1024)
-        # 确认卡片背景量化后保持纯净深海石墨色，不偏紫（采样标题下方非绘图区卡片底色）
+        # 确认全幅背景量化后保持纯净深海石墨色，不偏紫，且无外框与右上角小框
         self.assertTrue(
-            near_color(capsule_30d_img.getpixel((500, 96)), CARD_BG, tolerance=8)
+            near_color(capsule_30d_img.getpixel((750, 120)), CARD_BG, tolerance=8)
+        )
+        self.assertTrue(
+            near_color(capsule_30d_img.getpixel((1350, 20)), CANVAS_BG, tolerance=8)
         )
         # 确认 30 天图渲染了跨周交替背景带与周一中性竖线
         week_divs = build_time_band_dividers(start_30d, end)
         self.assertGreaterEqual(len(week_divs), 4)
+        plot_w = capsule_30d_img.width - PLOT_LEFT_PIXELS - PLOT_RIGHT_PADDING_PIXELS
         first_div_x = round(
-            PLOT_LEFT_PIXELS + 890 * (week_divs[0] - start_30d) / (end - start_30d)
+            PLOT_LEFT_PIXELS + plot_w * (week_divs[0] - start_30d) / (end - start_30d)
         )
         self.assertTrue(
             near_color(
-                capsule_30d_img.getpixel((first_div_x + 25, 125)),
+                capsule_30d_img.getpixel((first_div_x + 35, 185)),
                 DAY_BAND_BG,
                 tolerance=12,
             )
         )
         avg_30d_pixels = sum(
             near_color(capsule_30d_img.getpixel((x, y)), AVG_COLOR, tolerance=40)
-            for y in range(120, capsule_30d_img.height - 95)
-            for x in range(PLOT_LEFT_PIXELS, capsule_30d_img.width - 40)
+            for y in range(180, capsule_30d_img.height - PLOT_BOTTOM_PADDING_PIXELS)
+            for x in range(PLOT_LEFT_PIXELS, capsule_30d_img.width - PLOT_RIGHT_PADDING_PIXELS)
         )
-        self.assertGreater(avg_30d_pixels, 200)
+        self.assertGreater(avg_30d_pixels, 400)
 
-        # 检查右下角单柱时长与背景周期说明已渲染（非纯卡片背景色）
+        # 检查右下角单格时长说明（如“每格 8 小时”）已渲染，且左侧不含冗余的“跨周带”长尾巴
         meta_pixels = sum(
             not near_color(capsule_30d_img.getpixel((x, y)), CARD_BG, tolerance=12)
-            for y in range(capsule_30d_img.height - 38, capsule_30d_img.height - 20)
-            for x in range(capsule_30d_img.width - 180, capsule_30d_img.width - 40)
+            for y in range(capsule_30d_img.height - 52, capsule_30d_img.height - 20)
+            for x in range(capsule_30d_img.width - 150, capsule_30d_img.width - PLOT_RIGHT_PADDING_PIXELS)
         )
-        self.assertGreater(meta_pixels, 40)
+        self.assertGreater(meta_pixels, 60)
+        meta_left_clean_pixels = sum(
+            not near_color(capsule_30d_img.getpixel((x, y)), CARD_BG, tolerance=12)
+            for y in range(capsule_30d_img.height - 52, capsule_30d_img.height - 20)
+            for x in range(capsule_30d_img.width - 260, capsule_30d_img.width - 170)
+        )
+        self.assertEqual(meta_left_clean_pixels, 0)
 
         # 60 天边界非整日窗口（起点 20:00 UTC+8，首桶中点落在窗口外）：边缘胶囊按未裁剪中心投影，与次日柱保留干净空隙
         start_edge = int(datetime(2026, 5, 21, 20, 0, tzinfo=SHANGHAI).timestamp())
@@ -1064,11 +1092,11 @@ class TrendChartTests(unittest.TestCase):
             range_label="60 天",
         )
         edge_img = Image.open(io.BytesIO(base64.b64decode(edge_b64))).convert("RGB")
-        self.assertEqual(edge_img.size, (1000, 520))
+        self.assertEqual(edge_img.size, (1500, 780))
         self.assertLess(len(edge_b64.encode("ascii")), 64 * 1024)
         # 检查左边缘首柱与次日柱之间的槽位空隙为深色背景（不含胶囊蓝色填充；旧实现按边界钳位会直接覆盖此处并侵入次日柱）
-        gap_x = PLOT_LEFT_PIXELS + 3
-        gap_pixel = edge_img.getpixel((gap_x, 260))
+        gap_x = PLOT_LEFT_PIXELS + 5
+        gap_pixel = edge_img.getpixel((gap_x, 390))
         self.assertLessEqual(gap_pixel[2], CARD_BG[2] + 5)
 
     def test_multi_year_3650d_ticks_dividers_and_png_render_cleanly(self):
@@ -1112,7 +1140,7 @@ class TrendChartTests(unittest.TestCase):
         ten_year_img = Image.open(
             io.BytesIO(base64.b64decode(ten_year_b64))
         ).convert("RGB")
-        self.assertEqual(ten_year_img.size, (1000, 520))
+        self.assertEqual(ten_year_img.size, (1500, 780))
         self.assertLess(len(ten_year_b64.encode("ascii")), 64 * 1024)
 
 
