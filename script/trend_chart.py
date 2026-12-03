@@ -24,6 +24,7 @@ PLOT_LEFT_PIXELS = 70
 PLOT_RIGHT_PADDING_PIXELS = 40
 POINT_VISIBILITY_SPACING = 8
 BAND_POINT_SPACING_PIXELS = 4.8
+CAPSULE_SLOT_SPACING_PIXELS = 11.0
 SOFT_Y_FLOOR = 4
 STATUS_STRIP_HEIGHT = 5
 STATUS_STRIP_GAP = 10
@@ -33,6 +34,18 @@ TWO_DAYS_SECONDS = 2 * DAY_SECONDS
 DAY_DIVIDER_MIN_DURATION_SECONDS = 2 * DAY_SECONDS
 DAY_DIVIDER_MAX_DURATION_SECONDS = 8 * DAY_SECONDS
 MAX_SPARSE_BADGES = 6
+MAX_SHORT_SPARSE_BADGES = 4
+
+_CAPSULE_INTERVALS_SECONDS = (
+    60,
+    2 * 60,
+    5 * 60,
+    10 * 60,
+    15 * 60,
+    20 * 60,
+    30 * 60,
+    60 * 60,
+)
 
 _NICE_INTERVALS_SECONDS = (
     60,
@@ -210,6 +223,22 @@ def calculate_band_display_interval(
         max_data_points=target_points,
     )
     return max(int(min_interval_seconds), interval)
+
+
+def calculate_capsule_bar_interval(
+    duration_seconds: int,
+    *,
+    plot_width_pixels: float,
+    min_interval_seconds: int = MIN_QUERY_INTERVAL_SECONDS,
+) -> int:
+    """计算短周期圆角均值柱的整除小时桶宽（约每 11px 一格，24h=20m、7h=10m、48h=60m）。"""
+    duration = max(1, int(duration_seconds))
+    target_bars = max(18, min(84, int(float(plot_width_pixels) / CAPSULE_SLOT_SPACING_PIXELS)))
+    raw = max(float(min_interval_seconds), duration / target_bars)
+    for candidate in _CAPSULE_INTERVALS_SECONDS:
+        if candidate >= raw:
+            return candidate
+    return _CAPSULE_INTERVALS_SECONDS[-1]
 
 
 def monotone_cubic_interpolate(
@@ -577,17 +606,18 @@ def select_chart_mode(
     *,
     display_interval: int,
 ) -> str:
-    """按时间范围、活跃稀疏度与统计完整性自适应选择图表形态。
+    """按时间范围与活跃稀疏度自适应选择三种无尖刺图表形态。
 
-    - ``step_area``：短周期（<=48h）、全 0、或长周期无完整均值统计。
-    - ``sparse_impulse``：长周期（>48h）且极稀疏偶发登录（长草服），改用圆角脉冲柱。
-    - ``range_band``：长周期常态活跃且存在完整统计，使用峰值包络 + 均值主线。
+    - ``capsule_bars``：短周期（<=48h）或全 0，使用圆角均值柱 + 淡蓝峰值浮帽；
+      若短周期本身极稀疏，会额外在孤立峰顶附带时长胶囊。
+    - ``sparse_impulse``：长周期（>48h）且极稀疏“长草服”，使用脉冲柱 + 峰顶时长胶囊。
+    - ``range_band``：长周期（>48h）常态活跃，使用保形平滑峰值包络 + 均值主线（旧数据仅绘平滑峰值线）。
     """
     nonzero_points = [point for point in series if point.count > 0]
     if not nonzero_points:
-        return "step_area"
+        return "capsule_bars"
     if duration_seconds <= TWO_DAYS_SECONDS:
-        return "step_area"
+        return "capsule_bars"
 
     cluster_gap = max(display_interval * 2, int(duration_seconds * 0.02))
     cluster_count = 1
@@ -626,12 +656,7 @@ def select_chart_mode(
     if within_sparse_ceiling and (is_sparse_by_buckets or is_sparse_by_active):
         return "sparse_impulse"
 
-    if any(
-        point.stats_complete and point.avg_count is not None
-        for point in series
-    ):
-        return "range_band"
-    return "step_area"
+    return "range_band"
 
 
 def format_interval(interval_seconds: int) -> str:
@@ -1026,6 +1051,67 @@ def _build_sparse_clusters(
     return summarized
 
 
+def _draw_cluster_badges(
+    draw: ImageDraw.ImageDraw,
+    clusters: Sequence[_SparseCluster],
+    *,
+    max_badges: int,
+    y_at: Any,
+    left: float,
+    right: float,
+    top: float,
+    scale: int,
+    font: ImageFont.ImageFont,
+) -> None:
+    prioritized = sorted(
+        clusters,
+        key=lambda item: (-item.peak_count, item.center_x),
+    )[:max_badges]
+    placed_boxes: list[tuple[float, float, float, float]] = []
+    for cluster in sorted(prioritized, key=lambda item: item.center_x):
+        if cluster.stats_complete:
+            dur_text = format_active_duration(cluster.active_minutes)
+            if not dur_text.startswith("约"):
+                dur_text = f"约{dur_text}"
+            badge_text = f"{cluster.peak_count}人 · {dur_text}"
+        else:
+            badge_text = f"峰值 {cluster.peak_count}人"
+        tw, th, tx, ty = _text_metrics(draw, badge_text, font)
+        pw = tw + 14 * scale
+        ph = th + 8 * scale
+        px = min(right - pw, max(left, cluster.center_x - pw / 2))
+        py = max(top + 4 * scale, y_at(cluster.peak_count) - ph - 10 * scale)
+        for _attempt in range(2):
+            collides = any(
+                not (
+                    px + pw + 6 * scale <= bx0
+                    or px >= bx1 + 6 * scale
+                    or py + ph + 4 * scale <= by0
+                    or py >= by1 + 4 * scale
+                )
+                for bx0, by0, bx1, by1 in placed_boxes
+            )
+            if not collides:
+                break
+            py = max(top + 4 * scale, py - ph - 6 * scale)
+        else:
+            continue
+        placed_boxes.append((px, py, px + pw, py + ph))
+        draw.rounded_rectangle(
+            (px, py, px + pw, py + ph),
+            radius=6 * scale,
+            fill=(*BADGE_BG, 238),
+            outline=(*PEAK_COLOR, 155),
+            width=scale,
+        )
+        draw.text(
+            (px + 7 * scale - tx, py + 4 * scale - ty),
+            badge_text,
+            fill=(*BADGE_TEXT, 255),
+            font=font,
+        )
+
+
 def generate_trend_chart_image(
     history: Sequence[Any],
     server_name: str,
@@ -1281,49 +1367,17 @@ def generate_trend_chart_image(
             x_at=x_at,
             merge_distance=44 * scale,
         )
-        prioritized = sorted(
+        _draw_cluster_badges(
+            ov,
             clusters,
-            key=lambda item: (-item.peak_count, item.center_x),
-        )[:MAX_SPARSE_BADGES]
-        placed_boxes: list[tuple[float, float, float, float]] = []
-        for cluster in sorted(prioritized, key=lambda item: item.center_x):
-            if cluster.stats_complete:
-                dur_text = format_active_duration(cluster.active_minutes)
-                if not dur_text.startswith("约"):
-                    dur_text = f"约{dur_text}"
-                badge_text = f"{cluster.peak_count}人 · {dur_text}"
-            else:
-                badge_text = f"峰值 {cluster.peak_count}人"
-            tw, th, tx, ty = _text_metrics(ov, badge_text, badge_font)
-            pw = tw + 14 * scale
-            ph = th + 8 * scale
-            px = min(right - pw, max(left, cluster.center_x - pw / 2))
-            py = max(top + 4 * scale, y_at(cluster.peak_count) - ph - 10 * scale)
-            # 若水平与已放置胶囊碰撞，向上微调一层；仍碰撞则跳过，绝不叠字
-            for _attempt in range(2):
-                collides = any(
-                    not (px + pw + 6 * scale <= bx0 or px >= bx1 + 6 * scale or py + ph + 4 * scale <= by0 or py >= by1 + 4 * scale)
-                    for bx0, by0, bx1, by1 in placed_boxes
-                )
-                if not collides:
-                    break
-                py = max(top + 4 * scale, py - ph - 6 * scale)
-            else:
-                continue
-            placed_boxes.append((px, py, px + pw, py + ph))
-            ov.rounded_rectangle(
-                (px, py, px + pw, py + ph),
-                radius=6 * scale,
-                fill=(*BADGE_BG, 238),
-                outline=(*PEAK_COLOR, 155),
-                width=scale,
-            )
-            ov.text(
-                (px + 7 * scale - tx, py + 4 * scale - ty),
-                badge_text,
-                fill=(*BADGE_TEXT, 255),
-                font=badge_font,
-            )
+            max_badges=MAX_SPARSE_BADGES,
+            y_at=y_at,
+            left=left,
+            right=right,
+            top=top,
+            scale=scale,
+            font=badge_font,
+        )
 
     elif chart_mode == "range_band":
         band_interval = calculate_band_display_interval(
@@ -1469,53 +1523,90 @@ def generate_trend_chart_image(
                     )
 
     else:
-        # step_area：短周期 / 全 0 / 旧版无均值数据，使用离散阶梯面积图
+        # capsule_bars：短周期（<=48h）圆角均值柱 + 半透明峰值浮帽（零尖刺）
+        bar_interval = calculate_capsule_bar_interval(
+            duration_seconds,
+            plot_width_pixels=plot_width / scale,
+            min_interval_seconds=display_interval,
+        )
+        slot_px = plot_width * (bar_interval / duration_seconds)
+        bar_w = max(5 * scale, min(16 * scale, slot_px * 0.68))
+        all_bar_points: list[TrendSeriesPoint] = []
+        nonzero_bar_points: list[TrendSeriesPoint] = []
         for run in runs:
-            if len(run) == 1:
-                point = run[0]
-                cx = x_at(point.timestamp)
-                cy = y_at(point.count)
-                if point.count > 0:
-                    half_w = 3 * scale
-                    ov.rounded_rectangle(
-                        (max(left, cx - half_w), cy, min(right, cx + half_w), bottom),
-                        radius=2 * scale,
-                        fill=(*PEAK_COLOR, 60),
-                    )
-                radius = 4 * scale
-                ov.ellipse(
-                    (cx - radius, cy - radius, cx + radius, cy + radius),
-                    fill=(*PEAK_COLOR, 255),
-                    outline=(*CARD_BG, 255),
+            run_min_ts = run[0].timestamp - max(30, run[0].resolution_minutes * 30)
+            run_max_ts = run[-1].timestamp + max(30, run[-1].resolution_minutes * 30)
+            if bar_interval > display_interval and len(run) >= 2:
+                bar_run = aggregate_history_max(
+                    run,
+                    int(start_time),
+                    int(end_time),
+                    interval_seconds=bar_interval,
+                )
+            else:
+                bar_run = list(run)
+            all_bar_points.extend(bar_run)
+            for point in bar_run:
+                if point.count <= 0:
+                    continue
+                nonzero_bar_points.append(point)
+                clamped_ts = min(run_max_ts, max(run_min_ts, point.timestamp))
+                cx = x_at(clamped_ts)
+                bx0 = max(left, cx - bar_w / 2.0)
+                bx1 = min(right, cx + bar_w / 2.0)
+                if bx1 - bx0 < 2 * scale:
+                    bx1 = min(right, bx0 + 2 * scale)
+                y_peak = y_at(point.count)
+                ov.rounded_rectangle(
+                    (bx0, y_peak, bx1, bottom),
+                    radius=min(3 * scale, (bx1 - bx0) / 2.0),
+                    fill=(*PEAK_COLOR, 54),
+                    outline=(*PEAK_COLOR, 125),
                     width=scale,
                 )
-                continue
-
-            step_pts: list[tuple[float, float]] = []
-            for index, point in enumerate(run):
-                half_sec = max(30, point.resolution_minutes * 30)
-                if index == 0:
-                    seg_x0 = x_at(point.timestamp - half_sec)
-                else:
-                    prev = run[index - 1]
-                    seg_x0 = (x_at(prev.timestamp) + x_at(point.timestamp)) / 2.0
-                if index == len(run) - 1:
-                    seg_x1 = x_at(point.timestamp + half_sec)
-                else:
-                    nxt = run[index + 1]
-                    seg_x1 = (x_at(point.timestamp) + x_at(nxt.timestamp)) / 2.0
-                y = y_at(point.count)
-                step_pts.append((seg_x0, y))
-                step_pts.append((seg_x1, y))
-
-            if any(point.count > 0 for point in run):
-                poly = (
-                    [(step_pts[0][0], bottom)]
-                    + step_pts
-                    + [(step_pts[-1][0], bottom)]
+                ov.rounded_rectangle(
+                    (bx0, y_peak, bx1, min(bottom, y_peak + 2.5 * scale)),
+                    radius=min(1.5 * scale, (bx1 - bx0) / 2.0),
+                    fill=(*PEAK_COLOR, 235),
                 )
-                ov.polygon(poly, fill=(*PEAK_COLOR, 42))
-            ov.line(step_pts, fill=(*PEAK_COLOR, 240), width=2 * scale)
+                if (
+                    point.stats_complete
+                    and point.avg_count is not None
+                    and point.avg_count > 0
+                ):
+                    y_avg = min(bottom - 3 * scale, y_at(point.avg_count))
+                    inner_x0 = bx0 + scale
+                    inner_x1 = bx1 - scale
+                    if inner_x1 > inner_x0:
+                        ov.rounded_rectangle(
+                            (inner_x0, y_avg, inner_x1, bottom),
+                            radius=min(2.5 * scale, (inner_x1 - inner_x0) / 2.0),
+                            fill=(*AVG_COLOR, 218),
+                        )
+
+        # 短周期本身也极稀疏（如长草服查 24h）时，同样在孤立峰顶附带时长胶囊
+        if nonzero_bar_points:
+            short_nonzero_ratio = len(nonzero_bar_points) / max(1, len(all_bar_points))
+            short_clusters = _build_sparse_clusters(
+                nonzero_bar_points,
+                x_at=x_at,
+                merge_distance=max(bar_w * 2.5, 36 * scale),
+            )
+            if (
+                short_nonzero_ratio <= 0.12
+                and len(short_clusters) <= MAX_SHORT_SPARSE_BADGES
+            ):
+                _draw_cluster_badges(
+                    ov,
+                    short_clusters,
+                    max_badges=MAX_SHORT_SPARSE_BADGES,
+                    y_at=y_at,
+                    left=left,
+                    right=right,
+                    top=top,
+                    scale=scale,
+                    font=badge_font,
+                )
 
     # 4) 底部精致健康状态条（取代 -1 刻度：底灰无数据 -> 深绿正常在线 -> 珊瑚红故障）
     strip_y0 = bottom + STATUS_STRIP_GAP * scale
@@ -1576,18 +1667,32 @@ def generate_trend_chart_image(
     # 6) 底部紧凑图例
     legend_y = (height - 34) * scale
     legend_x = left
+    has_complete_stats = any(
+        point.stats_complete and point.avg_count is not None
+        for point in series
+    )
     if chart_mode == "sparse_impulse":
-        legend_items = [
-            ("短时峰值脉冲", _blend_rgb(PEAK_COLOR, CARD_BG, 0.72)),
-            ("桶内均值", AVG_COLOR),
-        ]
+        legend_items = [("短时峰值脉冲", _blend_rgb(PEAK_COLOR, CARD_BG, 0.72))]
+        if has_complete_stats:
+            legend_items.append(("桶内均值", AVG_COLOR))
     elif chart_mode == "range_band":
         legend_items = [
-            ("区间峰值包络", _blend_rgb(PEAK_COLOR, CARD_BG, 0.55)),
-            ("时间加权均值", AVG_COLOR),
+            (
+                "区间峰值包络" if has_complete_stats else "区间峰值趋势",
+                _blend_rgb(PEAK_COLOR, CARD_BG, 0.65),
+            )
         ]
+        if has_complete_stats:
+            legend_items.append(("时间加权均值", AVG_COLOR))
     else:
-        legend_items = [("在线人数（阶梯）", PEAK_COLOR)]
+        legend_items = [
+            (
+                "短时峰值上限" if has_complete_stats else "区间峰值人数",
+                _blend_rgb(PEAK_COLOR, CARD_BG, 0.68),
+            )
+        ]
+        if has_complete_stats:
+            legend_items.append(("持续在线均值", AVG_COLOR))
     legend_items.append(("服务在线", STATUS_ONLINE))
     if explicit_gaps:
         legend_items.append(("离线 / 不可达", UNREACHABLE))

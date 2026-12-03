@@ -27,6 +27,7 @@ from script.trend_chart import (
     build_natural_time_ticks,
     build_target_timestamps,
     calculate_band_display_interval,
+    calculate_capsule_bar_interval,
     calculate_query_interval,
     filter_points_in_gaps,
     format_axis_timestamp,
@@ -144,6 +145,20 @@ class TrendChartTests(unittest.TestCase):
             2 * 24 * 3600,
         )
 
+    def test_capsule_bar_interval_selects_clean_hour_divisors(self):
+        self.assertEqual(
+            calculate_capsule_bar_interval(7 * 3600, plot_width_pixels=890),
+            10 * 60,
+        )
+        self.assertEqual(
+            calculate_capsule_bar_interval(24 * 3600, plot_width_pixels=890),
+            20 * 60,
+        )
+        self.assertEqual(
+            calculate_capsule_bar_interval(48 * 3600, plot_width_pixels=890),
+            60 * 60,
+        )
+
     def test_monotone_cubic_interpolate_never_overshoots_extrema_or_flat_segments(self):
         points = [(0.0, 100.0), (10.0, 100.0), (20.0, 20.0), (30.0, 100.0), (40.0, 100.0)]
         sampled = monotone_cubic_interpolate(
@@ -245,7 +260,7 @@ class TrendChartTests(unittest.TestCase):
         self.assertIsNone(mixed[0].active_minutes)
 
     def test_select_chart_mode_adapts_to_range_sparsity_and_completeness(self):
-        # 24 小时短周期 -> 阶梯面积图
+        # 24 小时短周期 -> 圆角均值柱 + 峰值浮帽
         short_series = [
             TrendSeriesPoint(
                 timestamp=index * 120,
@@ -261,7 +276,7 @@ class TrendChartTests(unittest.TestCase):
         ]
         self.assertEqual(
             select_chart_mode(short_series, 24 * 3600, display_interval=120),
-            "step_area",
+            "capsule_bars",
         )
 
         # 30 天长草服仅 1 次登录 -> 稀疏脉冲柱模式
@@ -323,7 +338,7 @@ class TrendChartTests(unittest.TestCase):
             "range_band",
         )
 
-        # 7 天常态活跃但全是旧版无均值数据 -> 降级阶梯面积图，不伪造均值
+        # 7 天常态活跃但全是旧版无均值数据 -> 仍走平滑峰值曲线（不伪造均值）
         legacy_active_7d = [
             TrendSeriesPoint(
                 timestamp=index * 900,
@@ -337,7 +352,7 @@ class TrendChartTests(unittest.TestCase):
             select_chart_mode(
                 legacy_active_7d, 7 * 24 * 3600, display_interval=900
             ),
-            "step_area",
+            "range_band",
         )
 
     def test_natural_time_ticks_align_to_clean_shanghai_boundaries(self):
