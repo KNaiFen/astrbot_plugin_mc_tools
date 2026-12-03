@@ -2,7 +2,7 @@
 
 适用于 AstrBot 的 Minecraft Java 服务器状态、在线人数趋势、玩家进出通报与 RCON 远程控制插件。`/mc` 使用多行文字查询当前状态，`/mcdata` 使用按图宽聚合的时间序列趋势图展示历史人数和服务器故障区间，AstrBot 管理员可通过 `/mcrun` 向已配置的服务器发送 Minecraft 命令，并通过 `/mcrunlist` 查看当前群的 RCON 目标。
 
-当前版本：`v2.11.0`，完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：`v2.12.0`，完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 功能概览
 
@@ -58,7 +58,7 @@ data/plugin_data/astrbot_mcgetter/
 - 本次及常规插件升级会自动打开已有 schema；只有 schema 版本变化时才需要数据库升级事务。
 - 升级到 `v2.10.0` 时，`v2.9.x` 的按群 RCON JSON 列表会在首次启动时自动展开为多张单服务器配置卡；服务器 ID、地址、端口、密码与启用状态都会保留。更早的单服务器条目已与新格式兼容。
 - 升级到 `v2.11.0` 时，既有 SQLite schema v5 会在首次启动单事务内无损升级至 schema v6；历史 `10/30m` 旧桶原样保留并标记统计不完整（仅按峰值展示、不伪造均值），30 天后自然归并进 60 分钟层。
-- 升级到 schema v7 时，既有 SQLite 数据库会在首次启动时自动无损升级：为 `servers` 增加 `deleted_time` 软删除归档列，并将名称和地址唯一约束切换为仅针对在用服务器的部分唯一索引，所有历史趋势与故障区间完整保留。
+- 升级到 `v2.12.0` 时，既有 SQLite schema v6 会在首次启动时自动无损升级至 schema v7：为 `servers` 增加 `deleted_time` 软删除归档列，并将名称和地址唯一约束切换为仅针对在用服务器的部分唯一索引，所有历史趋势与故障区间完整保留。
 
 ### 迁移到其他电脑
 
@@ -74,7 +74,7 @@ data/plugin_data/astrbot_mcgetter/
 
 ```bash
 mkdir -p dist
-git archive --format=zip -9 --prefix=astrbot_mcgetter_enhanced/ --output=dist/astrbot_mcgetter_enhanced-v2.11.0-migration.zip HEAD
+git archive --format=zip -9 --prefix=astrbot_mcgetter_enhanced/ --output=dist/astrbot_mcgetter_enhanced-v2.12.0-migration.zip HEAD
 ```
 
 该命令仅打包当前提交中跟踪的文件；提交前不要加入虚拟环境、构建产物、缓存或本机专用流程文件。

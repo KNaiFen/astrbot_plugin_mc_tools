@@ -359,3 +359,9 @@
 - 决定：`/mcdata` 时间范围上限由 `365d` 放宽至 `3650d`（10 年 / `87600h`）；`build_natural_time_ticks` 针对多跨年窗口补充 `2~4 年` 半年刻度（`YYYY-01` / `07月`）与 `> 4 年` 按年刻度（`YYYY年`），`capsule_bars` 对 `3650d` 自动选用 `42 天` 分桶（约 87 根）并配合跨年背景带呈现。
 - 原因：60 分钟层数据本身永久保留，配合服务器软删除归档后，长期运行的周目服需要跨多年回溯历史，原 `365d` 硬限制和单月 X 轴刻度无法满足多年展示需求。
 - 影响：`script/mcdata_args.py`、`script/trend_chart.py`、帮助文本及测试同步更新至 `3650d`，不改变现有 `<= 365d` 窗口的视觉和分桶行为。
+
+## 2026-12-03：schema v7 软删除归档、/mcids、/mcpurge 与 3650 天上限发布为 v2.12.0
+
+- 决定：将 SQLite schema v7 软删除归档、`/mcids`、`/mcpurge`、已删除服务器按 ID 截至删除时刻倒查及 `3650d` 多年趋势支持统一发布为 `v2.12.0`，并在 `dev` 发版后将纯净运行代码与用户文档同步到 `main` 推送至 GitHub。
+- 原因：新增面向用户的命令与向后兼容的 schema v7 无损升级，适合作为功能版本递增，便于 AstrBot 通过 `main` 分支的 `metadata.yaml` 自动识别更新。
+- 影响：`metadata.yaml`、`README.md`、`CHANGELOG.md`、`AGENTS.md`、`docs/project-overview.md` 和 `.agents/context.md` 同步到 `v2.12.0`，全量单元测试为 218 项。
