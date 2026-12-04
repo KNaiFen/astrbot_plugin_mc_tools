@@ -19,6 +19,7 @@
 
 ## 已完成
 
+- [x] 修复趋势图平底圆顶柱（`_draw_top_rounded_rect`）在边缘裁剪出奇数窄宽柱时因 Pillow 部分圆角取整后 `2*r+2 > int_w` 触发 `ValueError: x1 must be greater than or equal to x0` 的问题，并补充回归测试。
 - [x] 趋势图升级为 `1500x780`（+50%）全幅无外框暗色样式、右上角三行无框纯文字指标、平底圆顶柱与亮边、右下角改写为 `每格 X` 并去掉跨日/周带文字。
 - [x] SQLite schema v7 服务器软删除归档（`deleted_time` + 仅在用部分唯一索引 + v6→v7 防级联无损重建）、`/mcids` 全部 ID 列表、`/mcpurge` 管理员真删除、`/mcdata` 3650 天上限与已删除 ID 截至删除时刻倒查及多年 X 轴刻度。
 - [x] SQLite schema v6 多统计量（峰值/谷值/时间加权和/有人分钟数/完整性标记）、`1/5/15/60m` 整除分层、防重复 `/mc` 权重污染、单 SQL 压缩和北京时间分桶对齐。

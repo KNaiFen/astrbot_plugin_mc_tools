@@ -27,6 +27,7 @@ from script.trend_chart import (
     STATUS_STRIP_GAP,
     STATUS_STRIP_HEIGHT,
     TrendSeriesPoint,
+    _draw_top_rounded_rect,
     _load_font,
     aggregate_history_max,
     build_day_divider_timestamps,
@@ -1142,6 +1143,109 @@ class TrendChartTests(unittest.TestCase):
         ).convert("RGB")
         self.assertEqual(ten_year_img.size, (1500, 780))
         self.assertLess(len(ten_year_b64.encode("ascii")), 64 * 1024)
+
+    def test_top_rounded_rect_handles_odd_narrow_and_fractional_boxes(self):
+        canvas = Image.new("RGBA", (120, 120), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(canvas)
+        for width_px in range(1, 22):
+            for height_px in (1, 2, 3, 5, 20):
+                for dx0, dx1 in ((0.0, 0.0), (0.54, 0.0), (0.49, 0.51), (0.51, 0.49)):
+                    box = (
+                        10.0 + dx0,
+                        10.0,
+                        10.0 + width_px + dx1,
+                        10.0 + height_px,
+                    )
+                    _draw_top_rounded_rect(
+                        draw,
+                        box,
+                        radius=min(9.6, (box[2] - box[0]) / 2.0),
+                        fill=(*PEAK_COLOR, 48),
+                        outline=(*PEAK_COLOR, 108),
+                        width=2,
+                    )
+        # 验证像素确实落入绘图区域且未抛 ValueError
+        self.assertIsNotNone(canvas.getbbox())
+
+    def test_edge_clipped_odd_width_bars_render_cleanly_across_modes(self):
+        # 复现 20:10:54 24h 窗口下右边缘残柱取整宽 15px 时触发 Pillow rounded_rectangle 异常的场景
+        end = int(datetime(2026, 12, 4, 20, 10, 54, tzinfo=SHANGHAI).timestamp())
+        start_24h = end - 24 * 3600
+        history_24h = [
+            TrendSeriesPoint(
+                timestamp=start_24h + i * 60 + 30,
+                count=1,
+                resolution_minutes=1,
+                min_count=1,
+                avg_count=1.0,
+                active_minutes=1.0,
+                weight_minutes=1,
+                stats_complete=True,
+            )
+            for i in range(24 * 60)
+        ]
+        encoded_24h = generate_trend_chart_image(
+            history_24h,
+            "[28]边缘残柱测试服",
+            start_time=start_24h,
+            end_time=end,
+            range_label="24 小时",
+        )
+        img_24h = Image.open(io.BytesIO(base64.b64decode(encoded_24h))).convert("RGB")
+        self.assertEqual(img_24h.size, (1500, 780))
+        self.assertLess(len(encoded_24h.encode("ascii")), 64 * 1024)
+        right_edge_pixels = sum(
+            near_color(img_24h.getpixel((x, y)), AVG_COLOR, tolerance=45)
+            or near_color(img_24h.getpixel((x, y)), PEAK_COLOR, tolerance=45)
+            for y in range(520, img_24h.height - PLOT_BOTTOM_PADDING_PIXELS)
+            for x in range(
+                img_24h.width - PLOT_RIGHT_PADDING_PIXELS - 12,
+                img_24h.width - PLOT_RIGHT_PADDING_PIXELS,
+            )
+        )
+        self.assertGreater(right_edge_pixels, 50)
+
+        # 同时验证长草服 sparse_impulse 左右边界奇数宽脉冲柱与最小画布 720x420
+        start_30d = end - 30 * 24 * 3600
+        sparse_edge = [
+            TrendSeriesPoint(
+                timestamp=start_30d + hour * 3600 + 1800,
+                count=1 if hour in (0, 30 * 24 - 1) else 0,
+                resolution_minutes=60,
+                min_count=0,
+                avg_count=0.5 if hour in (0, 30 * 24 - 1) else 0.0,
+                active_minutes=5.0 if hour in (0, 30 * 24 - 1) else 0.0,
+                weight_minutes=60,
+                stats_complete=True,
+            )
+            for hour in range(30 * 24)
+        ]
+        encoded_sparse = generate_trend_chart_image(
+            sparse_edge,
+            "[28]边缘稀疏服",
+            start_time=start_30d,
+            end_time=end,
+            range_label="30 天",
+        )
+        img_sparse = Image.open(
+            io.BytesIO(base64.b64decode(encoded_sparse))
+        ).convert("RGB")
+        self.assertEqual(img_sparse.size, (1500, 780))
+        self.assertLess(len(encoded_sparse.encode("ascii")), 64 * 1024)
+
+        encoded_small = generate_trend_chart_image(
+            [history_24h[-1]],
+            "[28]最小画布服",
+            start_time=start_24h,
+            end_time=end,
+            range_label="24 小时",
+            width=720,
+            height=420,
+        )
+        img_small = Image.open(
+            io.BytesIO(base64.b64decode(encoded_small))
+        ).convert("RGB")
+        self.assertEqual(img_small.size, (720, 420))
 
 
 if __name__ == "__main__":
