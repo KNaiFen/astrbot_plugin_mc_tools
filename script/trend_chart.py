@@ -1044,11 +1044,21 @@ def _draw_top_rounded_rect(
     box_h = y1 - y0
     if box_w <= 0 or box_h <= 0:
         return
+    ix0 = int(round(x0))
+    iy0 = int(round(y0))
+    ix1 = int(round(x1))
+    iy1 = int(round(y1))
+    int_w = ix1 - ix0
+    int_h = iy1 - iy0
     stroke_w = max(1, int(round(width)))
-    r = min(float(radius), (box_w - 1.0) / 2.0, box_h - 1.0)
+    # Pillow 对部分圆角 corners=(True, True, False, False) 先 round 坐标，
+    # 再按 top=[x0+r+1, ..., x1-r-1, ...] 与 left/right=[..., y0+r+1, ..., y1]
+    # 绘边框和填充，需保证 2*r+2 <= int_w 且 r <= int_h-1，防止奇数宽柱触发 ValueError。
+    max_r = min((int_w - 2) // 2, int_h - 1)
+    r = min(float(radius), float(max_r))
     if r < 1.0:
         draw.rectangle(
-            (x0, y0, x1, y1),
+            (ix0, iy0, ix1, iy1),
             fill=fill,
             outline=outline,
             width=stroke_w,
@@ -1056,7 +1066,7 @@ def _draw_top_rounded_rect(
         return
     if _SUPPORTS_ROUNDED_CORNERS:
         draw.rounded_rectangle(
-            (x0, y0, x1, y1),
+            (ix0, iy0, ix1, iy1),
             radius=r,
             fill=fill,
             outline=outline,
@@ -1065,15 +1075,15 @@ def _draw_top_rounded_rect(
         )
         return
     steps = 6
-    points: list[tuple[float, float]] = [(x0, y1), (x0, y0 + r)]
+    points: list[tuple[float, float]] = [(ix0, iy1), (ix0, iy0 + r)]
     for i in range(1, steps + 1):
         angle = math.pi - (math.pi / 2.0) * (i / steps)
-        points.append((x0 + r + r * math.cos(angle), y0 + r - r * math.sin(angle)))
-    points.append((x1 - r, y0))
+        points.append((ix0 + r + r * math.cos(angle), iy0 + r - r * math.sin(angle)))
+    points.append((ix1 - r, iy0))
     for i in range(1, steps + 1):
         angle = (math.pi / 2.0) * (1.0 - i / steps)
-        points.append((x1 - r + r * math.cos(angle), y0 + r - r * math.sin(angle)))
-    points.append((x1, y1))
+        points.append((ix1 - r + r * math.cos(angle), iy0 + r - r * math.sin(angle)))
+    points.append((ix1, iy1))
     draw.polygon(points, fill=fill, outline=outline)
 
 
